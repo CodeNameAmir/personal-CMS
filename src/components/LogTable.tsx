@@ -1,4 +1,5 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   CheckSquare,
   ChevronLeft,
@@ -75,9 +76,54 @@ export const LogTable: React.FC<LogTableProps> = ({
   onClearFilters,
 }) => {
   const t = getTranslator(lang);
-  const [openMenuId, setOpenMenuId] = useState<string | null>(null);
+  const [openMenu, setOpenMenu] = useState<{
+    log: LogEntry;
+    top?: number;
+    bottom?: number;
+    left?: number;
+    right?: number;
+  } | null>(null);
   const [bulkTagInput, setBulkTagInput] = useState('');
   const [bulkCategory, setBulkCategory] = useState('');
+
+  useEffect(() => {
+    if (!openMenu) return;
+    const close = () => setOpenMenu(null);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') close();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('scroll', close, true);
+    window.addEventListener('resize', close);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('scroll', close, true);
+      window.removeEventListener('resize', close);
+    };
+  }, [openMenu]);
+
+  const handleToggleRowMenu = (log: LogEntry, triggerEl: HTMLButtonElement) => {
+    if (openMenu?.log.id === log.id) {
+      setOpenMenu(null);
+      return;
+    }
+    const rect = triggerEl.getBoundingClientRect();
+    const menuWidth = 160;
+    const estimatedMenuHeight = 168;
+    const spaceBelow = window.innerHeight - rect.bottom;
+    const openUpward = spaceBelow < estimatedMenuHeight + 8 && rect.top > spaceBelow;
+    const isRtl = lang === 'fa' || getComputedStyle(document.documentElement).direction === 'rtl';
+
+    setOpenMenu({
+      log,
+      ...(openUpward
+        ? { bottom: Math.max(8, window.innerHeight - rect.top + 4) }
+        : { top: Math.min(window.innerHeight - estimatedMenuHeight - 8, rect.bottom + 4) }),
+      ...(isRtl
+        ? { left: Math.max(8, Math.min(rect.left, window.innerWidth - menuWidth - 8)) }
+        : { right: Math.max(8, Math.min(window.innerWidth - rect.right, window.innerWidth - menuWidth - 8)) }),
+    });
+  };
 
   const totalPages = Math.max(1, Math.ceil(totalLogs / pageSize));
   const startIdx = totalLogs === 0 ? 0 : (page - 1) * pageSize + 1;
@@ -258,7 +304,7 @@ export const LogTable: React.FC<LogTableProps> = ({
                 <tbody className="divide-y divide-[var(--border-hairline)] text-sm">
                   {logs.map((log) => {
                     const isSelected = selectedIds.includes(log.id);
-                    const isMenuOpen = openMenuId === log.id;
+                    const isMenuOpen = openMenu?.log.id === log.id;
                     return (
                       <tr
                         key={log.id}
@@ -359,72 +405,17 @@ export const LogTable: React.FC<LogTableProps> = ({
                           {formatRelativeTime(log.created_at)}
                         </td>
 
-                        <td className="py-2.5 ps-2 pe-4 align-middle text-end relative">
+                        <td className="py-2.5 ps-2 pe-4 align-middle text-end">
                           <button
                             type="button"
-                            onClick={() => setOpenMenuId(isMenuOpen ? null : log.id)}
+                            onClick={(e) => handleToggleRowMenu(log, e.currentTarget)}
                             aria-label={t('colActions')}
+                            aria-haspopup="menu"
+                            aria-expanded={isMenuOpen}
                             className="p-1.5 rounded-md text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-elevated)] transition-colors"
                           >
                             <MoreVertical className="w-4 h-4" />
                           </button>
-
-                          {isMenuOpen && (
-                            <>
-                              <div
-                                className="fixed inset-0 z-20"
-                                onClick={() => setOpenMenuId(null)}
-                                aria-hidden="true"
-                              />
-                              <div className="absolute end-4 top-10 z-30 w-40 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] py-1 shadow-lg text-start">
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setOpenMenuId(null);
-                                    onEditLog(log);
-                                  }}
-                                  className="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-                                >
-                                  <Pencil className="w-3.5 h-3.5" />
-                                  <span>{t('edit')}</span>
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setOpenMenuId(null);
-                                    onTogglePin(log);
-                                  }}
-                                  className="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-                                >
-                                  {log.pinned ? <PinOff className="w-3.5 h-3.5" /> : <Pin className="w-3.5 h-3.5" />}
-                                  <span>{log.pinned ? t('unpin') : t('pin')}</span>
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setOpenMenuId(null);
-                                    onCopyMessage(log.message);
-                                  }}
-                                  className="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-                                >
-                                  <Copy className="w-3.5 h-3.5" />
-                                  <span>{t('copyText')}</span>
-                                </button>
-                                <div className="my-1 border-t border-[var(--border-hairline)]" />
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setOpenMenuId(null);
-                                    onDeleteLog(log);
-                                  }}
-                                  className="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-red-400 hover:bg-red-500/10"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                  <span>{t('delete')}</span>
-                                </button>
-                              </div>
-                            </>
-                          )}
                         </td>
                       </tr>
                     );
@@ -590,6 +581,83 @@ export const LogTable: React.FC<LogTableProps> = ({
           </div>
         </div>
       </div>
+
+      {openMenu &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <>
+            <div
+              className="fixed inset-0 z-40"
+              onClick={() => setOpenMenu(null)}
+              aria-hidden="true"
+            />
+            <div
+              role="menu"
+              style={{
+                top: openMenu.top,
+                bottom: openMenu.bottom,
+                left: openMenu.left,
+                right: openMenu.right,
+              }}
+              className="fixed z-50 w-40 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] py-1 shadow-xl text-start"
+            >
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const target = openMenu.log;
+                  setOpenMenu(null);
+                  onEditLog(target);
+                }}
+                className="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+              >
+                <Pencil className="w-3.5 h-3.5" />
+                <span>{t('edit')}</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const target = openMenu.log;
+                  setOpenMenu(null);
+                  onTogglePin(target);
+                }}
+                className="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+              >
+                {openMenu.log.pinned ? <PinOff className="w-3.5 h-3.5" /> : <Pin className="w-3.5 h-3.5" />}
+                <span>{openMenu.log.pinned ? t('unpin') : t('pin')}</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const target = openMenu.log;
+                  setOpenMenu(null);
+                  onCopyMessage(target.message);
+                }}
+                className="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+              >
+                <Copy className="w-3.5 h-3.5" />
+                <span>{t('copyText')}</span>
+              </button>
+              <div className="my-1 border-t border-[var(--border-hairline)]" />
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const target = openMenu.log;
+                  setOpenMenu(null);
+                  onDeleteLog(target);
+                }}
+                className="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-red-400 hover:bg-red-500/10"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>{t('delete')}</span>
+              </button>
+            </div>
+          </>,
+          document.body
+        )}
     </div>
   );
 };

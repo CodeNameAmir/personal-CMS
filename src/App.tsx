@@ -4,7 +4,6 @@ import {
   Download,
   FileUp,
   FolderPlus,
-  Languages,
   LogOut,
   Menu,
   Pin,
@@ -594,17 +593,6 @@ export default function App() {
             >
               <FolderPlus className="w-3.5 h-3.5" />
               <span>{t('categoryBtn')}</span>
-            </button>
-
-            {/* Quick bilingual toggle */}
-            <button
-              type="button"
-              onClick={() => setLang((prev) => (prev === 'en' ? 'fa' : 'en'))}
-              aria-label={t('languageLabel')}
-              className="inline-flex items-center gap-1 px-2.5 py-2 rounded-lg text-xs font-medium border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors whitespace-nowrap shrink-0"
-            >
-              <Languages className="w-3.5 h-3.5" />
-              <span>{lang === 'en' ? 'FA' : 'EN'}</span>
             </button>
 
             {/* Import / Export menu */}

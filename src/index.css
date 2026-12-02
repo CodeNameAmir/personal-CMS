@@ -1,6 +1,15 @@
 @import "tailwindcss";
 @custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *, [data-theme="midnight"], [data-theme="midnight"] *));
 
+@theme {
+  --font-sans: "Plus Jakarta Sans", "Vazirmatn", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "JetBrains Mono", "Vazirmatn", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+:root[lang="fa"] {
+  --font-sans: "Vazirmatn", "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+}
+
 :root,
 :root[data-theme="dark"] {
   --bg-canvas: #0f1115;
@@ -65,14 +74,12 @@
     height: 100%;
     background-color: var(--bg-canvas);
     color: var(--text-primary);
-    font-family: "Plus Jakarta Sans", "Vazirmatn", -apple-system, BlinkMacSystemFont, sans-serif;
+    font-family: var(--font-sans);
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
   }
 
-  .font-mono,
   .tabular-nums {
-    font-family: "JetBrains Mono", "Vazirmatn", ui-monospace, SFMono-Regular, Menlo, monospace;
     font-variant-numeric: tabular-nums;
   }
 }
