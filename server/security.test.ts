@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { createApp, type CreateAppOptions } from '../server';
-import { BffError } from './supabaseProxy';
+import { BffError, mapSupabaseRpcError } from './supabaseProxy';
 import { SlidingWindowRateLimiter, validatePassword, validateTrustProxy } from './security';
 
 type RpcCall = { fn: string; params: Record<string, unknown> };
@@ -524,6 +524,245 @@ test('Input validation rejects invalid types, non-JSON Content-Type, strict bool
       const errBody = await internalErr.json();
       assert.equal(errBody.error, 'Internal server error.');
       assert.equal(errBody.code, 'INTERNAL_ERROR');
+    }
+  );
+});
+
+test('mapSupabaseRpcError maps PASSWORD_CHANGE_REQUIRED to HTTP 403', () => {
+  const err = mapSupabaseRpcError(400, {
+    message: 'PASSWORD_CHANGE_REQUIRED: Password change is required before accessing this resource.',
+    code: 'P0001',
+  });
+  assert.equal(err.status, 403);
+  assert.equal(err.code, 'PASSWORD_CHANGE_REQUIRED');
+  assert.match(err.message, /Password change is required/i);
+});
+
+test('Mandatory password change BFF flow: login, session restore, route blocking, wrong password, update, and logout', async () => {
+  const state = {
+    mustChangePassword: true,
+    currentToken: 'lbs_initial_forced_token_123456',
+    currentPassword: 'TempPassword-1!',
+  };
+
+  await withTestServer(
+    (fn, params) => {
+      if (fn === 'lb_login') {
+        if (params.p_username === 'legacy_user') {
+          return {
+            token: 'lbs_legacy_user_token_1234567890',
+            user: {
+              id: '22222222-2222-4222-8222-222222222222',
+              username: 'legacy_user',
+              must_change_password: false,
+            },
+          };
+        }
+        return {
+          token: state.currentToken,
+          user: {
+            id: '33333333-3333-4333-8333-333333333333',
+            username: 'manual_user',
+            must_change_password: state.mustChangePassword,
+          },
+        };
+      }
+
+      if (fn === 'lb_me') {
+        if (params.p_token === state.currentToken) {
+          return {
+            id: '33333333-3333-4333-8333-333333333333',
+            username: 'manual_user',
+            must_change_password: state.mustChangePassword,
+          };
+        }
+        throw new BffError('Session expired or invalid', 401, 'UNAUTHORIZED');
+      }
+
+      if (fn === 'lb_change_password') {
+        if (params.p_token !== state.currentToken) {
+          throw new BffError('Session expired or invalid', 401, 'UNAUTHORIZED');
+        }
+        if (params.p_current_password !== state.currentPassword) {
+          throw new BffError('Current password is incorrect.', 400);
+        }
+        state.currentPassword = String(params.p_new_password);
+        state.mustChangePassword = false;
+        state.currentToken = 'lbs_unlocked_rotated_token_123456';
+        return {
+          ok: true,
+          token: state.currentToken,
+          user: {
+            id: '33333333-3333-4333-8333-333333333333',
+            username: 'manual_user',
+            must_change_password: false,
+          },
+        };
+      }
+
+      if (fn === 'lb_logout') {
+        return true;
+      }
+
+      if (
+        fn === 'lb_get_workspace' ||
+        fn === 'lb_create_log' ||
+        fn === 'lb_create_category' ||
+        fn === 'lb_export_logs' ||
+        fn === 'lb_list_api_tokens'
+      ) {
+        if (params.p_token !== state.currentToken) {
+          throw new BffError('Session expired or invalid', 401, 'UNAUTHORIZED');
+        }
+        if (state.mustChangePassword) {
+          throw new BffError(
+            'Password change is required before accessing this resource.',
+            403,
+            'PASSWORD_CHANGE_REQUIRED'
+          );
+        }
+        if (fn === 'lb_get_workspace') {
+          return {
+            categories: [],
+            tags: [],
+            logs: [],
+            total_count: 0,
+            page: 1,
+            page_size: 20,
+            stats: {
+              total_logs: 0,
+              pinned_logs: 0,
+              total_categories: 0,
+              total_tags: 0,
+              by_category: [],
+              by_tag: [],
+              by_day: [],
+            },
+          };
+        }
+        return [];
+      }
+
+      return null;
+    },
+    async (baseUrl) => {
+      // 1. Existing user with must_change_password = false receives flag = false
+      const legacyLogin = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: JSON.stringify({ username: 'legacy_user', password: 'existing-password' }),
+      });
+      assert.equal(legacyLogin.status, 200);
+      const legacyBody = await legacyLogin.json();
+      assert.equal(legacyBody.user.must_change_password, false);
+
+      // 2. Newly created user logs in and receives must_change_password = true
+      const manualLogin = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: JSON.stringify({ username: 'manual_user', password: 'TempPassword-1!' }),
+      });
+      assert.equal(manualLogin.status, 200);
+      const manualBody = await manualLogin.json();
+      assert.equal(manualBody.user.must_change_password, true);
+
+      const initialCookie = `lb_session=${state.currentToken}`;
+
+      // 3. Session restore (/api/auth/me) preserves must_change_password = true across refresh
+      const meBefore = await fetch(`${baseUrl}/api/auth/me`, {
+        headers: { Cookie: initialCookie },
+      });
+      assert.equal(meBefore.status, 200);
+      assert.equal((await meBefore.json()).user.must_change_password, true);
+
+      // 4. Protected routes are blocked with 403 PASSWORD_CHANGE_REQUIRED while flag is true
+      const protectedCalls = [
+        fetch(`${baseUrl}/api/workspace`, { headers: { Cookie: initialCookie } }),
+        fetch(`${baseUrl}/api/logs`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+            Cookie: initialCookie,
+          },
+          body: JSON.stringify({ message: 'bypass attempt', tags: [] }),
+        }),
+        fetch(`${baseUrl}/api/categories`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+            Cookie: initialCookie,
+          },
+          body: JSON.stringify({ name: 'Bypass', color: '#3b82f6' }),
+        }),
+        fetch(`${baseUrl}/api/logs/export`, { headers: { Cookie: initialCookie } }),
+        fetch(`${baseUrl}/api/tokens`, { headers: { Cookie: initialCookie } }),
+      ];
+
+      for (const res of await Promise.all(protectedCalls)) {
+        assert.equal(res.status, 403);
+        const err = await res.json();
+        assert.equal(err.code, 'PASSWORD_CHANGE_REQUIRED');
+      }
+
+      // 5. Wrong current password fails and preserves must_change_password = true
+      const badCp = await fetch(`${baseUrl}/api/auth/change-password`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+          Cookie: initialCookie,
+        },
+        body: JSON.stringify({
+          currentPassword: 'wrong-password',
+          newPassword: 'Updated-Strong-Password-1!',
+        }),
+      });
+      assert.equal(badCp.status, 400);
+      assert.equal(state.mustChangePassword, true);
+
+      // 6. Logout succeeds even while must_change_password = true
+      const logoutWhileFlagged = await fetch(`${baseUrl}/api/auth/logout`, {
+        method: 'POST',
+        headers: {
+          'X-Requested-With': 'XMLHttpRequest',
+          Cookie: initialCookie,
+        },
+      });
+      assert.equal(logoutWhileFlagged.status, 200);
+      assert.match(logoutWhileFlagged.headers.get('set-cookie') || '', /Max-Age=0/i);
+
+      // 7. Valid password change updates flag to false, rotates cookie, and unlocks workspace
+      const goodCp = await fetch(`${baseUrl}/api/auth/change-password`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+          Cookie: initialCookie,
+        },
+        body: JSON.stringify({
+          currentPassword: 'TempPassword-1!',
+          newPassword: 'Updated-Strong-Password-1!',
+        }),
+      });
+      assert.equal(goodCp.status, 200);
+      const cpBody = await goodCp.json();
+      assert.equal(cpBody.ok, true);
+      assert.equal(cpBody.user.must_change_password, false);
+      const rotatedCookieHeader = goodCp.headers.get('set-cookie') || '';
+      assert.match(rotatedCookieHeader, /lb_session=lbs_unlocked_rotated_token_123456/);
+
+      const unlockedWorkspace = await fetch(`${baseUrl}/api/workspace`, {
+        headers: { Cookie: 'lb_session=lbs_unlocked_rotated_token_123456' },
+      });
+      assert.equal(unlockedWorkspace.status, 200);
     }
   );
 });

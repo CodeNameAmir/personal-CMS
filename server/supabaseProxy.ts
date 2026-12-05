@@ -87,6 +87,13 @@ export function mapSupabaseRpcError(
     return new BffError(clean, 401, 'UNAUTHORIZED');
   }
 
+  if (msg.includes('PASSWORD_CHANGE_REQUIRED:')) {
+    const clean =
+      msg.replace(/^.*PASSWORD_CHANGE_REQUIRED:\s*/i, '').trim() ||
+      'Password change is required before accessing this resource.';
+    return new BffError(clean, 403, 'PASSWORD_CHANGE_REQUIRED');
+  }
+
   if (
     code === 'PGRST202' ||
     code === 'PGRST205' ||

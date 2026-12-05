@@ -203,6 +203,11 @@ export const translations = {
     closeNavigation: 'Close navigation',
     closeModal: 'Close modal',
     createdAt: 'Created',
+    forcedPwTitle: 'Change your temporary password',
+    forcedPwSubtitle: 'For your security, you must set a new password before accessing your workspace.',
+    forcedPwRequiredNotice: 'Password update required before continuing',
+    forcedPwFooter: 'Your current session will remain active once your new password is saved',
+    currentPasswordRequired: 'Please enter your current password.',
   },
   fa: {
     appName: 'لاگ‌بوک',
@@ -406,6 +411,11 @@ export const translations = {
     closeNavigation: 'بستن منو',
     closeModal: 'بستن پنجره',
     createdAt: 'تاریخ ساخت',
+    forcedPwTitle: 'تغییر رمز عبور موقت',
+    forcedPwSubtitle: 'برای امنیت حساب، پیش از دسترسی به فضای کاری باید رمز عبور جدیدی تنظیم کنید.',
+    forcedPwRequiredNotice: 'تغییر رمز عبور پیش از ادامه الزامی است',
+    forcedPwFooter: 'پس از ذخیره رمز عبور جدید، نشست فعلی شما فعال باقی می‌ماند',
+    currentPasswordRequired: 'لطفاً رمز عبور فعلی خود را وارد کنید.',
   },
 } as const;
 

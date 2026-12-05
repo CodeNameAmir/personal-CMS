@@ -33,6 +33,7 @@ try {
 // Used ONLY when running on static hosting without the Express BFF (never persisted to localStorage)
 let inMemoryStaticToken: string | null = null;
 let unauthorizedHandler: (() => void) | null = null;
+let passwordChangeRequiredHandler: (() => void) | null = null;
 
 let cachedConfig: AppConfig | null = null;
 let cachedClient: SupabaseClient | null = null;
@@ -54,6 +55,22 @@ export function subscribeAuthEvents(onSignedOut: () => void): () => void {
 
 export function setUnauthorizedHandler(handler: () => void): void {
   unauthorizedHandler = handler;
+}
+
+export function setPasswordChangeRequiredHandler(handler: () => void): void {
+  passwordChangeRequiredHandler = handler;
+}
+
+function normalizeUserSession(raw: {
+  id: string;
+  username: string;
+  must_change_password?: boolean;
+}): UserSession {
+  return {
+    id: raw.id,
+    username: raw.username,
+    must_change_password: Boolean(raw.must_change_password),
+  };
 }
 
 export class ApiError extends Error {
@@ -158,6 +175,16 @@ function mapRpcError(
     throw new ApiError(clean, 401, 'UNAUTHORIZED');
   }
 
+  if (msg.includes('PASSWORD_CHANGE_REQUIRED:')) {
+    const clean =
+      msg.replace(/^.*PASSWORD_CHANGE_REQUIRED:\s*/i, '').trim() ||
+      'Password change is required before accessing this resource.';
+    if (passwordChangeRequiredHandler) {
+      passwordChangeRequiredHandler();
+    }
+    throw new ApiError(clean, 403, 'PASSWORD_CHANGE_REQUIRED');
+  }
+
   if (
     code === 'PGRST202' ||
     code === 'PGRST205' ||
@@ -221,6 +248,12 @@ async function callBff<T>(
       }
       throw new ApiError(message, 401, code || 'UNAUTHORIZED');
     }
+    if (res.status === 403 && code === 'PASSWORD_CHANGE_REQUIRED') {
+      if (passwordChangeRequiredHandler) {
+        passwordChangeRequiredHandler();
+      }
+      throw new ApiError(message, 403, code);
+    }
     throw new ApiError(message, res.status, code);
   }
 
@@ -242,7 +275,7 @@ export async function login(payload: {
 }): Promise<{ user: UserSession }> {
   const cfg = await fetchConfig();
   if (cfg.bffEnabled) {
-    return callBff<{ user: UserSession }>(
+    const res = await callBff<{ user: UserSession }>(
       '/api/auth/login',
       {
         method: 'POST',
@@ -250,6 +283,7 @@ export async function login(payload: {
       },
       { triggerUnauthorized: false }
     );
+    return { user: normalizeUserSession(res.user) };
   }
 
   const res = await callStaticRpc<{ token: string; user: UserSession }>(
@@ -258,7 +292,7 @@ export async function login(payload: {
     { triggerUnauthorized: false }
   );
   inMemoryStaticToken = res.token;
-  return { user: res.user };
+  return { user: normalizeUserSession(res.user) };
 }
 
 export async function signup(payload: {
@@ -267,7 +301,7 @@ export async function signup(payload: {
 }): Promise<{ user: UserSession }> {
   const cfg = await fetchConfig();
   if (cfg.bffEnabled) {
-    return callBff<{ user: UserSession }>(
+    const res = await callBff<{ user: UserSession }>(
       '/api/auth/signup',
       {
         method: 'POST',
@@ -275,6 +309,7 @@ export async function signup(payload: {
       },
       { triggerUnauthorized: false }
     );
+    return { user: normalizeUserSession(res.user) };
   }
 
   const res = await callStaticRpc<{ token: string; user: UserSession }>(
@@ -283,7 +318,7 @@ export async function signup(payload: {
     { triggerUnauthorized: false }
   );
   inMemoryStaticToken = res.token;
-  return { user: res.user };
+  return { user: normalizeUserSession(res.user) };
 }
 
 export async function restoreSession(): Promise<UserSession | null> {
@@ -292,7 +327,7 @@ export async function restoreSession(): Promise<UserSession | null> {
     if (!cfg.supabaseConfigured) return null;
     try {
       const res = await callBff<{ user: UserSession }>('/api/auth/me', {}, { triggerUnauthorized: false });
-      return res.user;
+      return normalizeUserSession(res.user);
     } catch {
       return null;
     }
@@ -300,11 +335,12 @@ export async function restoreSession(): Promise<UserSession | null> {
 
   if (!inMemoryStaticToken) return null;
   try {
-    return await callStaticRpc<UserSession>(
+    const res = await callStaticRpc<UserSession>(
       'lb_me',
       { p_token: inMemoryStaticToken },
       { triggerUnauthorized: false }
     );
+    return normalizeUserSession(res);
   } catch {
     inMemoryStaticToken = null;
     return null;
@@ -334,16 +370,23 @@ export async function logout(): Promise<void> {
   }
 }
 
-export async function changePassword(currentPassword: string, newPassword: string): Promise<{ ok: boolean }> {
+export async function changePassword(
+  currentPassword: string,
+  newPassword: string
+): Promise<{ ok: boolean; user?: UserSession }> {
   const cfg = await fetchConfig();
   if (cfg.bffEnabled) {
-    return callBff<{ ok: boolean }>('/api/auth/change-password', {
+    const res = await callBff<{ ok: boolean; user?: UserSession }>('/api/auth/change-password', {
       method: 'POST',
       body: JSON.stringify({ currentPassword, newPassword }),
     });
+    return {
+      ok: Boolean(res.ok),
+      ...(res.user ? { user: normalizeUserSession(res.user) } : {}),
+    };
   }
 
-  const res = await callStaticRpc<{ ok: boolean; token?: string }>('lb_change_password', {
+  const res = await callStaticRpc<{ ok: boolean; token?: string; user?: UserSession }>('lb_change_password', {
     p_token: requireStaticToken(),
     p_current_password: currentPassword,
     p_new_password: newPassword,
@@ -351,7 +394,10 @@ export async function changePassword(currentPassword: string, newPassword: strin
   if (res?.token) {
     inMemoryStaticToken = res.token;
   }
-  return { ok: true };
+  return {
+    ok: true,
+    ...(res?.user ? { user: normalizeUserSession(res.user) } : {}),
+  };
 }
 
 /* ---------------- Workspace Snapshot (Server-Paginated) ---------------- */

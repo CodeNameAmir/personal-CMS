@@ -20,6 +20,7 @@ create table if not exists public.users (
   id uuid primary key default gen_random_uuid(),
   username text unique not null,
   password_hash text not null,
+  must_change_password boolean not null default false,
   created_at timestamptz not null default now()
 );
 
@@ -339,12 +340,40 @@ begin
 
   select s.user_id into v_user_id
   from public.sessions s
+  join public.users u on u.id = s.user_id
   where s.token_hash = public.lb_hash_token(v_trimmed)
     and s.expires_at > now()
   limit 1;
 
   if v_user_id is null then
     raise exception 'UNAUTHORIZED: Session expired or invalid';
+  end if;
+
+  return v_user_id;
+end;
+$$;
+
+create or replace function public.lb_require_active_session(p_token text)
+returns uuid
+language plpgsql
+security definer
+set search_path = pg_catalog, public, extensions
+as $$
+declare
+  v_user_id uuid := public.lb_require_session(p_token);
+  v_must_change boolean;
+begin
+  select u.must_change_password into v_must_change
+  from public.users u
+  where u.id = v_user_id
+  limit 1;
+
+  if v_must_change is null then
+    raise exception 'UNAUTHORIZED: Account not found';
+  end if;
+
+  if v_must_change then
+    raise exception 'PASSWORD_CHANGE_REQUIRED: Password change is required before accessing this resource.';
   end if;
 
   return v_user_id;
@@ -508,8 +537,8 @@ begin
   end if;
 
   begin
-    insert into public.users (username, password_hash)
-    values (v_username, public.lb_hash_password(p_password))
+    insert into public.users (username, password_hash, must_change_password)
+    values (v_username, public.lb_hash_password(p_password), false)
     returning id into v_user_id;
   exception when unique_violation then
     raise exception 'Username is already registered.';
@@ -527,7 +556,11 @@ begin
 
   return jsonb_build_object(
     'token', v_raw_token,
-    'user', jsonb_build_object('id', v_user_id, 'username', v_username)
+    'user', jsonb_build_object(
+      'id', v_user_id,
+      'username', v_username,
+      'must_change_password', false
+    )
   );
 end;
 $$;
@@ -563,7 +596,7 @@ begin
     raise exception 'Invalid username or password.';
   end if;
 
-  select id, username, password_hash into v_user
+  select id, username, password_hash, must_change_password into v_user
   from public.users
   where lower(username) = v_username
   limit 1;
@@ -584,7 +617,11 @@ begin
 
   return jsonb_build_object(
     'token', v_raw_token,
-    'user', jsonb_build_object('id', v_user.id, 'username', v_user.username)
+    'user', jsonb_build_object(
+      'id', v_user.id,
+      'username', v_user.username,
+      'must_change_password', coalesce(v_user.must_change_password, false)
+    )
   );
 end;
 $$;
@@ -614,14 +651,14 @@ set search_path = pg_catalog, public, extensions
 as $$
 declare
   v_user_id uuid := public.lb_require_session(p_token);
-  v_username text;
+  v_user record;
 begin
-  select username into v_username
+  select username, must_change_password into v_user
   from public.users
   where id = v_user_id
   limit 1;
 
-  if v_username is null then
+  if v_user.username is null then
     raise exception 'UNAUTHORIZED: Account not found';
   end if;
 
@@ -630,7 +667,11 @@ begin
   where token_hash = public.lb_hash_token(trim(p_token))
     and expires_at < now() + interval '4 days';
 
-  return jsonb_build_object('id', v_user_id, 'username', v_username);
+  return jsonb_build_object(
+    'id', v_user_id,
+    'username', v_user.username,
+    'must_change_password', coalesce(v_user.must_change_password, false)
+  );
 end;
 $$;
 
@@ -646,7 +687,7 @@ set search_path = pg_catalog, public, extensions
 as $$
 declare
   v_user_id uuid := public.lb_require_session(p_token);
-  v_hash text;
+  v_user record;
   v_new_token text;
 begin
   perform public.lb_check_rate_limit('change_pw', v_user_id::text, 8, 900);
@@ -655,17 +696,23 @@ begin
     raise exception 'New password must be between 6 and 128 characters.';
   end if;
 
-  if p_current_password is null or char_length(p_current_password) > 128 then
+  if p_current_password is null or char_length(p_current_password) = 0 or char_length(p_current_password) > 128 then
     raise exception 'Current password is incorrect.';
   end if;
 
-  select password_hash into v_hash from public.users where id = v_user_id;
-  if v_hash is null or not public.lb_verify_password(p_current_password, v_hash) then
+  select username, password_hash into v_user
+  from public.users
+  where id = v_user_id
+  limit 1;
+
+  if v_user.password_hash is null or not public.lb_verify_password(p_current_password, v_user.password_hash) then
     raise exception 'Current password is incorrect.';
   end if;
 
   update public.users
-  set password_hash = public.lb_hash_password(p_new_password)
+  set
+    password_hash = public.lb_hash_password(p_new_password),
+    must_change_password = false
   where id = v_user_id;
 
   delete from public.sessions where user_id = v_user_id;
@@ -674,7 +721,15 @@ begin
   insert into public.sessions (user_id, token_hash, expires_at)
   values (v_user_id, public.lb_hash_token(v_new_token), now() + interval '7 days');
 
-  return jsonb_build_object('ok', true, 'token', v_new_token);
+  return jsonb_build_object(
+    'ok', true,
+    'token', v_new_token,
+    'user', jsonb_build_object(
+      'id', v_user_id,
+      'username', v_user.username,
+      'must_change_password', false
+    )
+  );
 end;
 $$;
 
@@ -696,7 +751,7 @@ security definer
 set search_path = pg_catalog, public, extensions
 as $$
 declare
-  v_user_id uuid := public.lb_require_session(p_token);
+  v_user_id uuid := public.lb_require_active_session(p_token);
   v_page int := greatest(1, coalesce(p_page, 1));
   v_page_size int := least(100, greatest(1, coalesce(p_page_size, 20)));
   v_offset int := (greatest(1, coalesce(p_page, 1)) - 1) * least(100, greatest(1, coalesce(p_page_size, 20)));
@@ -936,7 +991,7 @@ security definer
 set search_path = pg_catalog, public, extensions
 as $$
 declare
-  v_user_id uuid := public.lb_require_session(p_token);
+  v_user_id uuid := public.lb_require_active_session(p_token);
   v_q text := trim(coalesce(p_q, ''));
   v_mode text := case when lower(coalesce(p_tag_match_mode, 'any')) = 'all' then 'all' else 'any' end;
   v_selected_tags text[];
@@ -1047,7 +1102,7 @@ security definer
 set search_path = pg_catalog, public, extensions
 as $$
 declare
-  v_user_id uuid := public.lb_require_session(p_token);
+  v_user_id uuid := public.lb_require_active_session(p_token);
   v_name text := trim(coalesce(p_name, ''));
   v_color text := coalesce(nullif(trim(p_color), ''), '#3b82f6');
   v_row public.categories%rowtype;
@@ -1089,7 +1144,7 @@ security definer
 set search_path = pg_catalog, public, extensions
 as $$
 declare
-  v_user_id uuid := public.lb_require_session(p_token);
+  v_user_id uuid := public.lb_require_active_session(p_token);
   v_name text := trim(coalesce(p_name, ''));
   v_color text := coalesce(nullif(trim(p_color), ''), '#3b82f6');
   v_row public.categories%rowtype;
@@ -1133,7 +1188,7 @@ security definer
 set search_path = pg_catalog, public, extensions
 as $$
 declare
-  v_user_id uuid := public.lb_require_session(p_token);
+  v_user_id uuid := public.lb_require_active_session(p_token);
 begin
   update public.logs
   set category_id = null, updated_at = now()
@@ -1155,7 +1210,7 @@ security definer
 set search_path = pg_catalog, public, extensions
 as $$
 declare
-  v_user_id uuid := public.lb_require_session(p_token);
+  v_user_id uuid := public.lb_require_active_session(p_token);
   v_name text := public.lb_normalize_tag(p_name);
   v_color text;
   v_row public.tags%rowtype;
@@ -1206,7 +1261,7 @@ security definer
 set search_path = pg_catalog, public, extensions
 as $$
 declare
-  v_user_id uuid := public.lb_require_session(p_token);
+  v_user_id uuid := public.lb_require_active_session(p_token);
   v_name text := public.lb_normalize_tag(p_name);
   v_color text := coalesce(nullif(trim(p_color), ''), '#64748b');
   v_row public.tags%rowtype;
@@ -1250,7 +1305,7 @@ security definer
 set search_path = pg_catalog, public, extensions
 as $$
 declare
-  v_user_id uuid := public.lb_require_session(p_token);
+  v_user_id uuid := public.lb_require_active_session(p_token);
 begin
   delete from public.tags where id = p_id and user_id = v_user_id;
   return found;
@@ -1272,7 +1327,7 @@ security definer
 set search_path = pg_catalog, public, extensions
 as $$
 declare
-  v_user_id uuid := public.lb_require_session(p_token);
+  v_user_id uuid := public.lb_require_active_session(p_token);
   v_msg text := trim(coalesce(p_message, ''));
   v_cat_id uuid := null;
   v_log_id uuid;
@@ -1322,7 +1377,7 @@ security definer
 set search_path = pg_catalog, public, extensions
 as $$
 declare
-  v_user_id uuid := public.lb_require_session(p_token);
+  v_user_id uuid := public.lb_require_active_session(p_token);
   v_existing public.logs%rowtype;
   v_new_cat_id uuid;
   v_new_msg text;
@@ -1387,7 +1442,7 @@ security definer
 set search_path = pg_catalog, public, extensions
 as $$
 declare
-  v_user_id uuid := public.lb_require_session(p_token);
+  v_user_id uuid := public.lb_require_active_session(p_token);
 begin
   update public.logs
   set pinned = not pinned, updated_at = now()
@@ -1408,7 +1463,7 @@ security definer
 set search_path = pg_catalog, public, extensions
 as $$
 declare
-  v_user_id uuid := public.lb_require_session(p_token);
+  v_user_id uuid := public.lb_require_active_session(p_token);
 begin
   delete from public.logs where id = p_id and user_id = v_user_id;
   return found;
@@ -1428,7 +1483,7 @@ security definer
 set search_path = pg_catalog, public, extensions
 as $$
 declare
-  v_user_id uuid := public.lb_require_session(p_token);
+  v_user_id uuid := public.lb_require_active_session(p_token);
   v_affected int := 0;
   v_clean_tag text;
   v_tag_id uuid;
@@ -1512,7 +1567,7 @@ security definer
 set search_path = pg_catalog, public, extensions
 as $$
 declare
-  v_user_id uuid := public.lb_require_session(p_token);
+  v_user_id uuid := public.lb_require_active_session(p_token);
   v_item jsonb;
   v_msg text;
   v_cat_json jsonb;
@@ -1659,7 +1714,7 @@ security definer
 set search_path = pg_catalog, public, extensions
 as $$
 declare
-  v_user_id uuid := public.lb_require_session(p_token);
+  v_user_id uuid := public.lb_require_active_session(p_token);
 begin
   return coalesce((
     select jsonb_agg(
@@ -1684,7 +1739,7 @@ security definer
 set search_path = pg_catalog, public, extensions
 as $$
 declare
-  v_user_id uuid := public.lb_require_session(p_token);
+  v_user_id uuid := public.lb_require_active_session(p_token);
   v_name text := trim(coalesce(p_name, ''));
   v_raw text;
   v_prefix text;
@@ -1725,7 +1780,7 @@ security definer
 set search_path = pg_catalog, public, extensions
 as $$
 declare
-  v_user_id uuid := public.lb_require_session(p_token);
+  v_user_id uuid := public.lb_require_active_session(p_token);
 begin
   delete from public.api_tokens where id = p_id and user_id = v_user_id;
   return found;
@@ -1749,6 +1804,7 @@ declare
   v_token_hash text;
   v_token_id uuid;
   v_user_id uuid;
+  v_must_change boolean;
   v_msg text := trim(coalesce(p_message, ''));
   v_cat_name text := left(coalesce(nullif(trim(p_category), ''), 'Webhook'), 64);
   v_cat_id uuid;
@@ -1769,13 +1825,19 @@ begin
     raise exception 'A log cannot have more than 25 tags.';
   end if;
 
-  select id, user_id into v_token_id, v_user_id
-  from public.api_tokens
-  where token_hash = v_token_hash
+  select t.id, t.user_id, u.must_change_password
+  into v_token_id, v_user_id, v_must_change
+  from public.api_tokens t
+  join public.users u on u.id = t.user_id
+  where t.token_hash = v_token_hash
   limit 1;
 
   if v_user_id is null then
     raise exception 'UNAUTHORIZED: Invalid API token';
+  end if;
+
+  if coalesce(v_must_change, false) then
+    raise exception 'PASSWORD_CHANGE_REQUIRED: Password change is required before accessing this resource.';
   end if;
 
   update public.api_tokens set last_used_at = now() where id = v_token_id;
@@ -1803,6 +1865,7 @@ revoke all on function public.lb_verify_password(text, text) from public, anon, 
 revoke all on function public.lb_check_rate_limit(text, text, integer, integer) from public, anon, authenticated;
 revoke all on function public.lb_cleanup_expired_sessions(integer) from public, anon, authenticated;
 revoke all on function public.lb_require_session(text) from public, anon, authenticated;
+revoke all on function public.lb_require_active_session(text) from public, anon, authenticated;
 revoke all on function public.lb_hydrate_log(uuid, uuid) from public, anon, authenticated;
 revoke all on function public.lb_find_or_create_category(uuid, text) from public, anon, authenticated;
 revoke all on function public.lb_sync_log_tags(uuid, uuid, text[]) from public, anon, authenticated;

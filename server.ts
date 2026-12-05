@@ -166,13 +166,22 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
         throw new BffError(pwError, 400, 'VALIDATION_ERROR');
       }
 
-      const result = await rpc<{ token: string; user: { id: string; username: string } }>('lb_signup', {
+      const result = await rpc<{
+        token: string;
+        user: { id: string; username: string; must_change_password?: boolean };
+      }>('lb_signup', {
         p_username: username,
         p_password: body.password,
       });
 
       setSessionCookie(res, req, result.token);
-      res.status(201).json({ user: result.user });
+      res.status(201).json({
+        user: {
+          id: result.user.id,
+          username: result.user.username,
+          must_change_password: Boolean(result.user.must_change_password),
+        },
+      });
     } catch (err) {
       next(err);
     }
@@ -200,13 +209,22 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
         throw new BffError('Invalid username or password.', 400, 'VALIDATION_ERROR');
       }
 
-      const result = await rpc<{ token: string; user: { id: string; username: string } }>('lb_login', {
+      const result = await rpc<{
+        token: string;
+        user: { id: string; username: string; must_change_password?: boolean };
+      }>('lb_login', {
         p_username: username,
         p_password: password,
       });
 
       setSessionCookie(res, req, result.token);
-      res.json({ user: result.user });
+      res.json({
+        user: {
+          id: result.user.id,
+          username: result.user.username,
+          must_change_password: Boolean(result.user.must_change_password),
+        },
+      });
     } catch (err) {
       next(err);
     }
@@ -215,8 +233,16 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
   router.get('/auth/me', async (req, res, next) => {
     try {
       const token = requireSessionFromCookie(req);
-      const user = await rpc<{ id: string; username: string }>('lb_me', { p_token: token });
-      res.json({ user });
+      const user = await rpc<{ id: string; username: string; must_change_password?: boolean }>('lb_me', {
+        p_token: token,
+      });
+      res.json({
+        user: {
+          id: user.id,
+          username: user.username,
+          must_change_password: Boolean(user.must_change_password),
+        },
+      });
     } catch (err) {
       if (err instanceof BffError && err.status === 401) {
         clearSessionCookie(res, req);
@@ -255,7 +281,11 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
         throw new BffError(pwError, 400, 'VALIDATION_ERROR');
       }
 
-      const result = await rpc<{ ok: boolean; token?: string }>('lb_change_password', {
+      const result = await rpc<{
+        ok: boolean;
+        token?: string;
+        user?: { id: string; username: string; must_change_password?: boolean };
+      }>('lb_change_password', {
         p_token: token,
         p_current_password: currentPassword,
         p_new_password: newPassword,
@@ -264,7 +294,18 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
       if (result?.token) {
         setSessionCookie(res, req, result.token);
       }
-      res.json({ ok: true });
+      res.json({
+        ok: true,
+        ...(result?.user
+          ? {
+              user: {
+                id: result.user.id,
+                username: result.user.username,
+                must_change_password: Boolean(result.user.must_change_password),
+              },
+            }
+          : {}),
+      });
     } catch (err) {
       next(err);
     }

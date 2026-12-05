@@ -85,6 +85,7 @@ export interface ImportResult {
 export interface UserSession {
   id: string;
   username: string;
+  must_change_password: boolean;
 }
 
 export interface AppConfig {

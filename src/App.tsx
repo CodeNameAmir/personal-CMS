@@ -28,6 +28,7 @@ import {
   importLogs,
   logout,
   restoreSession,
+  setPasswordChangeRequiredHandler,
   setUnauthorizedHandler,
   subscribeAuthEvents,
   togglePinLog,
@@ -36,6 +37,7 @@ import {
   updateTag,
 } from './api/client';
 import { AuthScreen } from './components/AuthScreen';
+import { MandatoryPasswordChangeScreen } from './components/MandatoryPasswordChangeScreen';
 import { LogTable } from './components/LogTable';
 import {
   AccountModal,
@@ -58,6 +60,11 @@ import type {
   ThemeId,
   UserSession,
 } from './types/logbook';
+import {
+  MANDATORY_PASSWORD_CHANGE_PATH,
+  normalizeAppPathname,
+  resolveAuthRoute,
+} from './utils/authRouteGuard';
 
 const EMPTY_FILTERS: LogFilters = {
   q: '',
@@ -138,7 +145,9 @@ export default function App() {
 
   const [user, setUser] = useState<UserSession | null>(null);
   const [restoringSession, setRestoringSession] = useState<boolean>(true);
-  const [activeTab, setActiveTab] = useState<'logs' | 'stats'>('logs');
+  const [pathname, setPathname] = useState<string>(() =>
+    typeof window !== 'undefined' ? normalizeAppPathname(window.location.pathname) : '/'
+  );
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
 
   const [categories, setCategories] = useState<Category[]>([]);
@@ -178,17 +187,67 @@ export default function App() {
     }, 3200);
   }, []);
 
+  const clearWorkspaceState = useCallback(() => {
+    setPagedLogs([]);
+    setTotalLogsCount(0);
+    setStats(null);
+    setCategories([]);
+    setTags([]);
+    setFilters(EMPTY_FILTERS);
+    setSearchDraft('');
+    setSelectedIds([]);
+    setEditingLog(undefined);
+    setDetailLog(null);
+    setTaxonomyModal(null);
+    setImportModalFormat(null);
+    setAccountModalOpen(false);
+    setDataMenuOpen(false);
+    setUserMenuOpen(false);
+    setMobileSidebarOpen(false);
+  }, []);
+
+  const navigateTo = useCallback((targetPath: string, replace = false) => {
+    const normalized = normalizeAppPathname(targetPath);
+    if (typeof window !== 'undefined') {
+      const current = normalizeAppPathname(window.location.pathname);
+      if (current !== normalized) {
+        if (replace) {
+          window.history.replaceState(null, '', normalized);
+        } else {
+          window.history.pushState(null, '', normalized);
+        }
+      }
+    }
+    setPathname(normalized);
+  }, []);
+
+  useEffect(() => {
+    const syncPath = () => {
+      setPathname(normalizeAppPathname(window.location.pathname));
+    };
+    window.addEventListener('popstate', syncPath);
+    window.addEventListener('hashchange', syncPath);
+    return () => {
+      window.removeEventListener('popstate', syncPath);
+      window.removeEventListener('hashchange', syncPath);
+    };
+  }, []);
+
   useEffect(() => {
     setUnauthorizedHandler(() => {
       setUser(null);
-      setPagedLogs([]);
-      setTotalLogsCount(0);
-      setStats(null);
-      setCategories([]);
-      setTags([]);
+      clearWorkspaceState();
       pushToast(getTranslator(lang)('sessionExpired'), 'error');
     });
-  }, [pushToast, lang]);
+  }, [pushToast, lang, clearWorkspaceState]);
+
+  useEffect(() => {
+    setPasswordChangeRequiredHandler(() => {
+      setUser((prev) => (prev ? { ...prev, must_change_password: true } : prev));
+      clearWorkspaceState();
+      navigateTo(MANDATORY_PASSWORD_CHANGE_PATH, true);
+    });
+  }, [clearWorkspaceState, navigateTo]);
 
   // Restore HttpOnly cookie session on page load & sync sign-out across tabs
   useEffect(() => {
@@ -204,18 +263,42 @@ export default function App() {
 
     const unsubscribe = subscribeAuthEvents(() => {
       setUser(null);
-      setPagedLogs([]);
-      setTotalLogsCount(0);
-      setStats(null);
-      setCategories([]);
-      setTags([]);
+      clearWorkspaceState();
     });
 
     return () => {
       active = false;
       unsubscribe();
     };
-  }, []);
+  }, [clearWorkspaceState]);
+
+  const routeState = useMemo(
+    () =>
+      resolveAuthRoute({
+        restoringSession,
+        user,
+        pathname,
+      }),
+    [restoringSession, user, pathname]
+  );
+
+  useEffect(() => {
+    if ('redirectTo' in routeState && routeState.redirectTo) {
+      navigateTo(routeState.redirectTo, true);
+    }
+  }, [routeState, navigateTo]);
+
+  const activeTab: 'logs' | 'stats' = routeState.kind === 'workspace' ? routeState.tab : 'logs';
+  const setActiveTab = useCallback(
+    (tab: 'logs' | 'stats') => {
+      if (user?.must_change_password) {
+        navigateTo(MANDATORY_PASSWORD_CHANGE_PATH, true);
+        return;
+      }
+      navigateTo(tab === 'stats' ? '/stats' : '/');
+    },
+    [user, navigateTo]
+  );
 
   const handleApiError = useCallback(
     async (err: unknown, fallback: string) => {
@@ -233,7 +316,7 @@ export default function App() {
   );
 
   const loadWorkspaceData = useCallback(async () => {
-    if (!user) return;
+    if (!user || user.must_change_password) return;
     setLoadingLogs(true);
     try {
       const snapshot = await fetchWorkspace({
@@ -254,7 +337,7 @@ export default function App() {
   }, [user, filters, page, pageSize, handleApiError]);
 
   useEffect(() => {
-    if (user) {
+    if (user && !user.must_change_password) {
       loadWorkspaceData();
     }
   }, [user, loadWorkspaceData]);
@@ -279,7 +362,7 @@ export default function App() {
 
   // Keyboard shortcuts: '/' focuses search, 'n' opens New Log when not typing
   useEffect(() => {
-    if (!user) return;
+    if (!user || user.must_change_password) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       const inInput =
@@ -493,17 +576,11 @@ export default function App() {
     setUserMenuOpen(false);
     await logout();
     setUser(null);
-    setPagedLogs([]);
-    setTotalLogsCount(0);
-    setStats(null);
-    setCategories([]);
-    setTags([]);
-    setFilters(EMPTY_FILTERS);
-    setSearchDraft('');
-    setSelectedIds([]);
+    clearWorkspaceState();
+    navigateTo('/', true);
   };
 
-  if (restoringSession) {
+  if (routeState.kind === 'loading') {
     return (
       <div className="min-h-screen flex items-center justify-center bg-[var(--bg-canvas)] text-[var(--text-secondary)] text-sm">
         {t('pleaseWait')}
@@ -511,7 +588,7 @@ export default function App() {
     );
   }
 
-  if (!user) {
+  if (routeState.kind === 'auth' || !user) {
     return (
       <AuthScreen
         theme={theme}
@@ -519,12 +596,30 @@ export default function App() {
         onChangeTheme={setTheme}
         onChangeLang={setLang}
         onAuthenticated={(loggedInUser) => {
+          clearWorkspaceState();
           setUser(loggedInUser);
-          setActiveTab('logs');
-          setFilters(EMPTY_FILTERS);
-          setSearchDraft('');
           setPage(1);
+          navigateTo(loggedInUser.must_change_password ? MANDATORY_PASSWORD_CHANGE_PATH : '/', true);
         }}
+      />
+    );
+  }
+
+  if (routeState.kind === 'mandatory_password_change') {
+    return (
+      <MandatoryPasswordChangeScreen
+        user={user}
+        theme={theme}
+        lang={lang}
+        onChangeTheme={setTheme}
+        onChangeLang={setLang}
+        onPasswordChanged={(updatedUser) => {
+          setUser(updatedUser);
+          setPage(1);
+          navigateTo('/', true);
+          pushToast(t('passwordUpdated'), 'ok');
+        }}
+        onLogout={handleLogout}
       />
     );
   }

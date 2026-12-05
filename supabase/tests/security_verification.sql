@@ -22,6 +22,7 @@ declare
     'public.lb_check_rate_limit(text, text, integer, integer)',
     'public.lb_cleanup_expired_sessions(integer)',
     'public.lb_require_session(text)',
+    'public.lb_require_active_session(text)',
     'public.lb_hydrate_log(uuid, uuid)',
     'public.lb_find_or_create_category(uuid, text)',
     'public.lb_sync_log_tags(uuid, uuid, text[])'
@@ -218,6 +219,174 @@ begin
   end loop;
   if not v_flood_blocked then
     raise exception 'SECURITY_FAIL: DB-level global signup anti-flood limit did not trigger';
+  end if;
+end $$;
+
+-- 5. Mandatory password change enforcement & SQL verification
+do $$
+declare
+  v_manual_user_id uuid;
+  v_login_res jsonb;
+  v_me_res jsonb;
+  v_cp_res jsonb;
+  v_ws_res jsonb;
+  v_token text;
+  v_rotated_token text;
+  v_blocked boolean := false;
+  v_cat_blocked boolean := false;
+  v_log_blocked boolean := false;
+  v_export_blocked boolean := false;
+  v_token_blocked boolean := false;
+  v_wrong_pw_rejected boolean := false;
+  v_logged_out_blocked boolean := false;
+  v_old_token_blocked boolean := false;
+  v_old_pw_blocked boolean := false;
+begin
+  -- 5a. Manual account creation with hashed temporary password and default categories
+  insert into public.users (username, password_hash, must_change_password)
+  values ('manual_verify_01', public.lb_hash_password('TempPass-01!'), true)
+  returning id into v_manual_user_id;
+
+  insert into public.categories (user_id, name, color) values
+    (v_manual_user_id, 'General', '#3b82f6'),
+    (v_manual_user_id, 'API', '#8b5cf6'),
+    (v_manual_user_id, 'Notes', '#10b981')
+  on conflict (user_id, name) do nothing;
+
+  -- 5b. Login succeeds and reports must_change_password = true
+  v_login_res := public.lb_login('manual_verify_01', 'TempPass-01!');
+  if coalesce((v_login_res->'user'->>'must_change_password')::boolean, false) is not true then
+    raise exception 'FUNCTIONAL_FAIL: lb_login did not return must_change_password = true';
+  end if;
+  v_token := v_login_res->>'token';
+
+  -- 5c. Session validation (lb_me) still works and reports must_change_password = true
+  v_me_res := public.lb_me(v_token);
+  if coalesce((v_me_res->>'must_change_password')::boolean, false) is not true then
+    raise exception 'FUNCTIONAL_FAIL: lb_me did not return must_change_password = true';
+  end if;
+
+  -- 5d. Direct calls to protected RPCs are rejected while must_change_password = true
+  begin
+    perform public.lb_get_workspace(v_token);
+  exception when others then
+    if sqlerrm like 'PASSWORD_CHANGE_REQUIRED:%' then v_blocked := true; end if;
+  end;
+  if not v_blocked then
+    raise exception 'SECURITY_FAIL: lb_get_workspace was allowed while must_change_password = true';
+  end if;
+
+  begin
+    perform public.lb_create_category(v_token, 'BypassCat', '#3b82f6');
+  exception when others then
+    if sqlerrm like 'PASSWORD_CHANGE_REQUIRED:%' then v_cat_blocked := true; end if;
+  end;
+  if not v_cat_blocked then
+    raise exception 'SECURITY_FAIL: lb_create_category was allowed while must_change_password = true';
+  end if;
+
+  begin
+    perform public.lb_create_log(v_token, 'Bypass log entry', null, array[]::text[], false, null);
+  exception when others then
+    if sqlerrm like 'PASSWORD_CHANGE_REQUIRED:%' then v_log_blocked := true; end if;
+  end;
+  if not v_log_blocked then
+    raise exception 'SECURITY_FAIL: lb_create_log was allowed while must_change_password = true';
+  end if;
+
+  begin
+    perform public.lb_export_logs(v_token);
+  exception when others then
+    if sqlerrm like 'PASSWORD_CHANGE_REQUIRED:%' then v_export_blocked := true; end if;
+  end;
+  if not v_export_blocked then
+    raise exception 'SECURITY_FAIL: lb_export_logs was allowed while must_change_password = true';
+  end if;
+
+  begin
+    perform public.lb_list_api_tokens(v_token);
+  exception when others then
+    if sqlerrm like 'PASSWORD_CHANGE_REQUIRED:%' then v_token_blocked := true; end if;
+  end;
+  if not v_token_blocked then
+    raise exception 'SECURITY_FAIL: lb_list_api_tokens was allowed while must_change_password = true';
+  end if;
+
+  -- 5e. Incorrect current password does NOT change password or reset must_change_password
+  begin
+    perform public.lb_change_password(v_token, 'Wrong-Current-Pass', 'New-Strong-Pass-99!');
+  exception when others then
+    v_wrong_pw_rejected := true;
+  end;
+  if not v_wrong_pw_rejected then
+    raise exception 'SECURITY_FAIL: Wrong current password was accepted by lb_change_password';
+  end if;
+  if not exists (
+    select 1 from public.users where id = v_manual_user_id and must_change_password = true
+  ) then
+    raise exception 'SECURITY_FAIL: must_change_password was cleared after failed password change';
+  end if;
+
+  -- 5f. Logout works even while must_change_password = true and invalidates that session
+  if not public.lb_logout(v_token) then
+    raise exception 'FUNCTIONAL_FAIL: lb_logout failed while must_change_password = true';
+  end if;
+  begin
+    perform public.lb_me(v_token);
+  exception when others then
+    v_logged_out_blocked := true;
+  end;
+  if not v_logged_out_blocked then
+    raise exception 'SECURITY_FAIL: Logged out session remained valid';
+  end if;
+
+  -- 5g. Re-login with temporary password still requires password change
+  v_login_res := public.lb_login('manual_verify_01', 'TempPass-01!');
+  if coalesce((v_login_res->'user'->>'must_change_password')::boolean, false) is not true then
+    raise exception 'SECURITY_FAIL: must_change_password did not persist across re-login';
+  end if;
+  v_token := v_login_res->>'token';
+
+  -- 5h. Valid password change atomically updates password_hash, sets must_change_password = false, and rotates session
+  v_cp_res := public.lb_change_password(v_token, 'TempPass-01!', 'Final-Strong-Pass-42!');
+  if coalesce((v_cp_res->>'ok')::boolean, false) is not true
+     or coalesce((v_cp_res->'user'->>'must_change_password')::boolean, true) is not false then
+    raise exception 'FUNCTIONAL_FAIL: Unexpected lb_change_password response %', v_cp_res;
+  end if;
+  v_rotated_token := v_cp_res->>'token';
+
+  begin
+    perform public.lb_me(v_token);
+  exception when others then
+    v_old_token_blocked := true;
+  end;
+  if not v_old_token_blocked then
+    raise exception 'SECURITY_FAIL: Pre-change token remained valid after mandatory password change';
+  end if;
+
+  -- 5i. Workspace access and default categories are unlocked after password change
+  v_me_res := public.lb_me(v_rotated_token);
+  if coalesce((v_me_res->>'must_change_password')::boolean, true) is not false then
+    raise exception 'FUNCTIONAL_FAIL: lb_me still reported must_change_password = true after change';
+  end if;
+  v_ws_res := public.lb_get_workspace(v_rotated_token);
+  if jsonb_array_length(v_ws_res->'categories') <> 3 then
+    raise exception 'FUNCTIONAL_FAIL: Expected 3 default categories, got %', v_ws_res->'categories';
+  end if;
+
+  -- 5j. Temporary password no longer works after change, new password logs in normally
+  begin
+    perform public.lb_login('manual_verify_01', 'TempPass-01!');
+  exception when others then
+    v_old_pw_blocked := true;
+  end;
+  if not v_old_pw_blocked then
+    raise exception 'SECURITY_FAIL: Temporary password still accepted after change';
+  end if;
+
+  v_login_res := public.lb_login('manual_verify_01', 'Final-Strong-Pass-42!');
+  if coalesce((v_login_res->'user'->>'must_change_password')::boolean, true) is not false then
+    raise exception 'FUNCTIONAL_FAIL: Subsequent login still flagged must_change_password';
   end if;
 end $$;
 

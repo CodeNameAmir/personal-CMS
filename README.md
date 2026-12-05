@@ -27,14 +27,81 @@ A fast, bilingual (**English LTR** & **Persian RTL**) structured log manager bui
 1. Create a project in [Supabase](https://supabase.com/).
 2. Open **SQL Editor** in your Supabase Dashboard:
    - **Fresh installation**: Run the full contents of [`supabase/schema.sql`](supabase/schema.sql).
-   - **Upgrading an existing database**: Run [`supabase/migrations/0001_security_hardening.sql`](supabase/migrations/0001_security_hardening.sql), [`supabase/migrations/0002_deep_security_hardening.sql`](supabase/migrations/0002_deep_security_hardening.sql), and [`supabase/migrations/0003_relax_password_min_length.sql`](supabase/migrations/0003_relax_password_min_length.sql) (preserves existing user data while upgrading schema privileges, constraints, indexes, function `search_path`, DB signup flood limits, import resilience, and 6-character minimum passwords).
-   - *(Optional verification)*: Run [`supabase/tests/security_verification.sql`](supabase/tests/security_verification.sql) against a staging database (wrapped in `BEGIN; ... ROLLBACK;`) to verify privilege lockdown and tenant isolation.
+   - **Upgrading an existing database**: Run [`supabase/migrations/0001_security_hardening.sql`](supabase/migrations/0001_security_hardening.sql), [`supabase/migrations/0002_deep_security_hardening.sql`](supabase/migrations/0002_deep_security_hardening.sql), [`supabase/migrations/0003_relax_password_min_length.sql`](supabase/migrations/0003_relax_password_min_length.sql), and [`supabase/migrations/0004_mandatory_password_change.sql`](supabase/migrations/0004_mandatory_password_change.sql) (preserves existing user data while upgrading schema privileges, constraints, indexes, function `search_path`, DB signup flood limits, import resilience, 6-character minimum passwords, and mandatory first-login password change enforcement).
+   - *(Optional verification)*: Run [`supabase/tests/security_verification.sql`](supabase/tests/security_verification.sql) against a staging database (wrapped in `BEGIN; ... ROLLBACK;`) to verify privilege lockdown, tenant isolation, and mandatory password-change enforcement.
 3. From **Project Settings → API**, copy:
    - **Project URL** (`SUPABASE_URL` / `VITE_SUPABASE_URL`)
    - **Publishable / Anon Key** (`SUPABASE_PUBLISHABLE_KEY` / `VITE_SUPABASE_PUBLISHABLE_KEY`)
    - *(Optional, server-only)* **Secret / Service Role Key** (`SUPABASE_SECRET_KEY`) for scheduled expired-session & rate-limit cleanup in Express BFF mode.
 
 > **Security Note**: Never place `SUPABASE_SECRET_KEY` or `service_role` in `VITE_*` variables or static frontend builds. Only `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY` should be present in static builds.
+
+### Manual Account Creation (Supabase SQL Editor)
+
+When creating a new user manually in the Supabase **SQL Editor**, hash the temporary password with `public.lb_hash_password(...)` and set `must_change_password = TRUE`. **Never store a temporary password in plaintext.**
+
+Usernames must be lowercase and match `^[a-z0-9][a-z0-9._-]{1,63}$` (2–64 characters).
+
+Insert the user and create their default categories (`General`, `API`, and `Notes`) in a single transaction:
+
+```sql
+BEGIN;
+
+WITH new_user AS (
+    INSERT INTO public.users (
+        username,
+        password_hash,
+        must_change_password
+    )
+    VALUES (
+        'new_username',
+        public.lb_hash_password('temporary_password'),
+        TRUE
+    )
+    RETURNING id
+)
+INSERT INTO public.categories (user_id, name, color)
+SELECT new_user.id, c.name, c.color
+FROM new_user
+CROSS JOIN (
+    VALUES
+        ('General', '#3b82f6'),
+        ('API', '#8b5cf6'),
+        ('Notes', '#10b981')
+) AS c(name, color)
+ON CONFLICT (user_id, name) DO NOTHING;
+
+COMMIT;
+```
+
+Or if inserting the user first and seeding categories separately:
+
+```sql
+INSERT INTO public.users (
+    username,
+    password_hash,
+    must_change_password
+)
+VALUES (
+    'new_username',
+    public.lb_hash_password('temporary_password'),
+    TRUE
+)
+RETURNING id;
+```
+
+Then replace `<USER_ID>` with the returned UUID to add the default categories:
+
+```sql
+INSERT INTO public.categories (user_id, name, color)
+VALUES
+    ('<USER_ID>', 'General', '#3b82f6'),
+    ('<USER_ID>', 'API', '#8b5cf6'),
+    ('<USER_ID>', 'Notes', '#10b981')
+ON CONFLICT (user_id, name) DO NOTHING;
+```
+
+On the user's first login, `lb_login` and `/api/auth/me` report `must_change_password: true`. Both PostgreSQL (`lb_require_active_session`) and the frontend route guard block access to workspace data, logs, categories, tags, exports, and API tokens until the user updates their password (6–128 characters), which atomically hashes the new password, sets `must_change_password = FALSE`, and rotates their session token.
 
 ---
 
