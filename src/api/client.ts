@@ -185,6 +185,13 @@ function mapRpcError(
     throw new ApiError(clean, 403, 'PASSWORD_CHANGE_REQUIRED');
   }
 
+  if (msg.includes('PUBLIC_SIGNUP_DISABLED:')) {
+    const clean =
+      msg.replace(/^.*PUBLIC_SIGNUP_DISABLED:\s*/i, '').trim() ||
+      'Public registration is disabled.';
+    throw new ApiError(clean, 403, 'SIGNUP_DISABLED');
+  }
+
   if (
     code === 'PGRST202' ||
     code === 'PGRST205' ||
@@ -295,30 +302,11 @@ export async function login(payload: {
   return { user: normalizeUserSession(res.user) };
 }
 
-export async function signup(payload: {
+export async function signup(_payload: {
   username: string;
   password: string;
 }): Promise<{ user: UserSession }> {
-  const cfg = await fetchConfig();
-  if (cfg.bffEnabled) {
-    const res = await callBff<{ user: UserSession }>(
-      '/api/auth/signup',
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      },
-      { triggerUnauthorized: false }
-    );
-    return { user: normalizeUserSession(res.user) };
-  }
-
-  const res = await callStaticRpc<{ token: string; user: UserSession }>(
-    'lb_signup',
-    { p_username: payload.username, p_password: payload.password },
-    { triggerUnauthorized: false }
-  );
-  inMemoryStaticToken = res.token;
-  return { user: normalizeUserSession(res.user) };
+  throw new ApiError('Public registration is disabled.', 403, 'SIGNUP_DISABLED');
 }
 
 export async function restoreSession(): Promise<UserSession | null> {

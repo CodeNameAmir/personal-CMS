@@ -1,9 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import { Eye, EyeOff, Languages, Lock, Moon, ShieldCheck, Sun } from 'lucide-react';
-import { ApiError, fetchConfig, fetchSupabaseSchema, login, signup } from '../api/client';
+import { ApiError, fetchConfig, fetchSupabaseSchema, login } from '../api/client';
 import { getTranslator } from '../i18n/translations';
 import type { AppConfig, Language, ThemeId, UserSession } from '../types/logbook';
-import { MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH } from '../utils/logFormatters';
+import { MAX_PASSWORD_LENGTH } from '../utils/logFormatters';
 
 interface AuthScreenProps {
   theme: ThemeId;
@@ -21,7 +21,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   onAuthenticated,
 }) => {
   const t = getTranslator(lang);
-  const [mode, setMode] = useState<'login' | 'signup'>('login');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -60,17 +59,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       return;
     }
 
-    if (mode === 'signup') {
-      if (!/^[a-z0-9][a-z0-9._-]{1,63}$/.test(trimmedUsername)) {
-        setErrorMsg(t('usernameInvalid'));
-        return;
-      }
-      if (password.length < MIN_PASSWORD_LENGTH) {
-        setErrorMsg(t('passwordMinLength'));
-        return;
-      }
-    }
-
     if (password.length > MAX_PASSWORD_LENGTH) {
       setErrorMsg(t('passwordMaxLength'));
       return;
@@ -84,10 +72,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
     setSubmitting(true);
     try {
-      const res =
-        mode === 'signup'
-          ? await signup({ username: trimmedUsername, password })
-          : await login({ username: trimmedUsername, password });
+      const res = await login({ username: trimmedUsername, password });
       onAuthenticated(res.user);
     } catch (err) {
       if (err instanceof ApiError && err.code === 'SCHEMA_MISSING') {
@@ -133,10 +118,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-7">
           <div className="mb-6">
             <h1 className="text-xl font-semibold tracking-tight text-[var(--text-primary)]">
-              {mode === 'login' ? t('signInTitle') : t('signUpTitle')}
+              {t('signInTitle')}
             </h1>
             <p className="mt-1.5 text-sm text-[var(--text-secondary)]">
-              {mode === 'login' ? t('signInSubtitle') : t('signUpSubtitle')}
+              {t('signInSubtitle')}
             </p>
           </div>
 
@@ -168,12 +153,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   id="auth-password"
                   type={showPassword ? 'text' : 'password'}
                   dir={password ? 'ltr' : lang === 'fa' ? 'rtl' : 'ltr'}
-                  autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
-                  minLength={mode === 'signup' ? MIN_PASSWORD_LENGTH : undefined}
+                  autoComplete="current-password"
                   maxLength={MAX_PASSWORD_LENGTH}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  placeholder={mode === 'signup' ? t('passwordPlaceholder') : '••••••••'}
+                  placeholder="••••••••"
                   className="w-full px-3.5 py-2.5 pe-10 text-sm rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)]"
                   required
                 />
@@ -212,43 +196,13 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               className="w-full py-2.5 px-4 rounded-lg text-sm font-medium text-white bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-50 transition-colors flex items-center justify-center gap-2"
             >
               <Lock className="w-4 h-4" />
-              <span>{submitting ? t('pleaseWait') : mode === 'login' ? t('signIn') : t('createAccount')}</span>
+              <span>{submitting ? t('pleaseWait') : t('signIn')}</span>
             </button>
           </form>
 
-          <div className="mt-5 text-center text-sm text-[var(--text-secondary)]">
-            {mode === 'login' ? (
-              <>
-                {t('noAccountYet')}{' '}
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMode('signup');
-                    setErrorMsg('');
-                    setSchemaMissing(false);
-                  }}
-                  className="font-medium text-[var(--accent)] hover:underline"
-                >
-                  {t('createOne')}
-                </button>
-              </>
-            ) : (
-              <>
-                {t('alreadyRegistered')}{' '}
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMode('login');
-                    setErrorMsg('');
-                    setSchemaMissing(false);
-                  }}
-                  className="font-medium text-[var(--accent)] hover:underline"
-                >
-                  {t('signIn')}
-                </button>
-              </>
-            )}
-          </div>
+          <p className="mt-5 text-center text-xs text-[var(--text-muted)]">
+            {t('manualProvisioningNotice')}
+          </p>
         </div>
       </main>
 

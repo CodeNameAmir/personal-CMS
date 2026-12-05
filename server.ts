@@ -141,50 +141,11 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
   });
 
   /* ---------------- Auth ---------------- */
-  router.post('/auth/signup', requireJsonContentType, async (req, res, next) => {
-    try {
-      const limits = getRateLimitConfig();
-      const ip = getClientIp(req);
-      const body = requireBodyObject(req);
-      const username = normalizeUsername(body.username);
-
-      if (!(await enforceLimit(res, 'signup_global', 'all', limits.signupGlobalMax, limits.signupGlobalWindowMs))) return;
-      if (!(await enforceLimit(res, 'signup_ip', ip, limits.signupIpMax, limits.signupIpWindowMs))) return;
-      if (!(await enforceLimit(res, 'signup_user', username || 'empty', limits.signupUserMax, limits.signupUserWindowMs))) {
-        return;
-      }
-
-      if (typeof body.username !== 'string' || username.length < 2 || username.length > 64 || !isValidUsername(username)) {
-        throw new BffError(
-          'Username must be 2–64 characters using lowercase letters, numbers, dots, underscores, or hyphens.',
-          400,
-          'VALIDATION_ERROR'
-        );
-      }
-      const pwError = validatePassword(body.password);
-      if (pwError) {
-        throw new BffError(pwError, 400, 'VALIDATION_ERROR');
-      }
-
-      const result = await rpc<{
-        token: string;
-        user: { id: string; username: string; must_change_password?: boolean };
-      }>('lb_signup', {
-        p_username: username,
-        p_password: body.password,
-      });
-
-      setSessionCookie(res, req, result.token);
-      res.status(201).json({
-        user: {
-          id: result.user.id,
-          username: result.user.username,
-          must_change_password: Boolean(result.user.must_change_password),
-        },
-      });
-    } catch (err) {
-      next(err);
-    }
+  router.post('/auth/signup', requireJsonContentType, (_req, res) => {
+    res.status(403).json({
+      error: 'Public registration is disabled. Accounts must be created by an administrator.',
+      code: 'SIGNUP_DISABLED',
+    });
   });
 
   router.post('/auth/login', requireJsonContentType, async (req, res, next) => {

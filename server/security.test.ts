@@ -35,12 +35,9 @@ async function withTestServer(
   }
 }
 
-test('HttpOnly session cookie lifecycle: signup, login, me, change-password rotation, and logout', async () => {
+test('HttpOnly session cookie lifecycle: signup disabled, login, me, change-password rotation, and logout', async () => {
   await withTestServer(
     (fn, params) => {
-      if (fn === 'lb_signup') {
-        return { token: 'lbs_signup_token_secret_123456', user: { id: '11111111-1111-4111-8111-111111111111', username: params.p_username } };
-      }
       if (fn === 'lb_login') {
         return { token: 'lbs_login_token_secret_123456', user: { id: '11111111-1111-4111-8111-111111111111', username: params.p_username } };
       }
@@ -58,7 +55,7 @@ test('HttpOnly session cookie lifecycle: signup, login, me, change-password rota
       return null;
     },
     async (baseUrl, calls) => {
-      // Public signup sets HttpOnly cookie and omits raw token from JSON body
+      // Public signup is disabled -> 403 SIGNUP_DISABLED and never calls lb_signup
       const signupRes = await fetch(`${baseUrl}/api/auth/signup`, {
         method: 'POST',
         headers: {
@@ -67,14 +64,28 @@ test('HttpOnly session cookie lifecycle: signup, login, me, change-password rota
         },
         body: JSON.stringify({ username: 'Alice', password: 'correct-horse-battery' }),
       });
-      assert.equal(signupRes.status, 201);
+      assert.equal(signupRes.status, 403);
       const signupBody = await signupRes.json();
-      assert.equal(signupBody.user.username, 'alice');
-      assert.equal('token' in signupBody, false);
-      const signupCookie = signupRes.headers.get('set-cookie') || '';
-      assert.match(signupCookie, /lb_session=lbs_signup_token_secret_123456/);
-      assert.match(signupCookie, /HttpOnly/i);
-      assert.match(signupCookie, /SameSite=Lax/i);
+      assert.equal(signupBody.code, 'SIGNUP_DISABLED');
+      assert.equal(calls.length, 0);
+
+      // Plain HTTP login sets HttpOnly SameSite=Lax cookie and omits raw token from JSON body
+      const loginHttpRes = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: JSON.stringify({ username: 'Alice', password: 'legacy-password-value' }),
+      });
+      assert.equal(loginHttpRes.status, 200);
+      const loginHttpBody = await loginHttpRes.json();
+      assert.equal(loginHttpBody.user.username, 'alice');
+      assert.equal('token' in loginHttpBody, false);
+      const loginHttpCookie = loginHttpRes.headers.get('set-cookie') || '';
+      assert.match(loginHttpCookie, /lb_session=lbs_login_token_secret_123456/);
+      assert.match(loginHttpCookie, /HttpOnly/i);
+      assert.match(loginHttpCookie, /SameSite=Lax/i);
 
       // With trustProxy='1', HTTPS proxy header sets Secure + SameSite=None + Partitioned cookie
       const loginHttpsRes = await fetch(`${baseUrl}/api/auth/login`, {
@@ -277,50 +288,19 @@ test('Security headers including Permissions-Policy, strict CORS, and config saf
   );
 });
 
-test('Rate limiting enforces HTTP 429 on login, configurable signup IP/username/global anti-abuse limits, and X-Forwarded-For spoofing defense', async () => {
-  const prevIpMax = process.env.SIGNUP_RATE_LIMIT_IP_MAX;
-  const prevUserMax = process.env.SIGNUP_RATE_LIMIT_USER_MAX;
-  const prevGlobalMax = process.env.SIGNUP_RATE_LIMIT_GLOBAL_MAX;
+test('Rate limiting enforces HTTP 429 on login IP and username limits with X-Forwarded-For spoofing defense', async () => {
+  const prevIpMax = process.env.LOGIN_RATE_LIMIT_IP_MAX;
+  const prevUserMax = process.env.LOGIN_RATE_LIMIT_USER_MAX;
 
-  process.env.SIGNUP_RATE_LIMIT_IP_MAX = '3';
-  process.env.SIGNUP_RATE_LIMIT_USER_MAX = '2';
-  process.env.SIGNUP_RATE_LIMIT_GLOBAL_MAX = '5';
+  process.env.LOGIN_RATE_LIMIT_IP_MAX = '15';
+  process.env.LOGIN_RATE_LIMIT_USER_MAX = '12';
 
   try {
     await withTestServer(
-      (fn, params) => {
-        if (fn === 'lb_signup') {
-          return { token: `lbs_${params.p_username}`, user: { id: '11111111-1111-4111-8111-111111111111', username: params.p_username } };
-        }
+      () => {
         throw new BffError('Invalid username or password.', 401, 'UNAUTHORIZED');
       },
       async (baseUrl) => {
-        // Signup works for distinct valid users until IP limit (3) triggers even when X-Forwarded-For is rotated
-        for (let i = 1; i <= 3; i += 1) {
-          const ok = await fetch(`${baseUrl}/api/auth/signup`, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'X-Requested-With': 'XMLHttpRequest',
-              'X-Forwarded-For': `198.51.100.${i}`,
-            },
-            body: JSON.stringify({ username: `friend_${i}`, password: 'strong-password-123' }),
-          });
-          assert.equal(ok.status, 201);
-        }
-
-        const blockedSignup = await fetch(`${baseUrl}/api/auth/signup`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Requested-With': 'XMLHttpRequest',
-            'X-Forwarded-For': '203.0.113.99',
-          },
-          body: JSON.stringify({ username: 'friend_4', password: 'strong-password-123' }),
-        });
-        assert.equal(blockedSignup.status, 429);
-        assert.ok(Number(blockedSignup.headers.get('retry-after')) > 0);
-
         // Login user limit is 12 per 15 min window
         let lastStatus = 0;
         let retryAfter = '';
@@ -330,6 +310,7 @@ test('Rate limiting enforces HTTP 429 on login, configurable signup IP/username/
             headers: {
               'Content-Type': 'application/json',
               'X-Requested-With': 'XMLHttpRequest',
+              'X-Forwarded-For': `198.51.100.${i + 1}`,
             },
             body: JSON.stringify({ username: 'victim', password: 'wrong-password-attempt' }),
           });
@@ -338,15 +319,31 @@ test('Rate limiting enforces HTTP 429 on login, configurable signup IP/username/
         }
         assert.equal(lastStatus, 429);
         assert.ok(Number(retryAfter) > 0);
+
+        // IP limit (15 total) triggers even across different usernames and rotated spoofed X-Forwarded-For headers
+        let ipLimitedStatus = 0;
+        for (let i = 0; i < 4; i += 1) {
+          const res = await fetch(`${baseUrl}/api/auth/login`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Requested-With': 'XMLHttpRequest',
+              'X-Forwarded-For': `203.0.113.${i + 1}`,
+            },
+            body: JSON.stringify({ username: `other_user_${i}`, password: 'wrong-password-attempt' }),
+          });
+          ipLimitedStatus = res.status;
+          retryAfter = res.headers.get('retry-after') || '';
+        }
+        assert.equal(ipLimitedStatus, 429);
+        assert.ok(Number(retryAfter) > 0);
       }
     );
   } finally {
-    if (prevIpMax === undefined) delete process.env.SIGNUP_RATE_LIMIT_IP_MAX;
-    else process.env.SIGNUP_RATE_LIMIT_IP_MAX = prevIpMax;
-    if (prevUserMax === undefined) delete process.env.SIGNUP_RATE_LIMIT_USER_MAX;
-    else process.env.SIGNUP_RATE_LIMIT_USER_MAX = prevUserMax;
-    if (prevGlobalMax === undefined) delete process.env.SIGNUP_RATE_LIMIT_GLOBAL_MAX;
-    else process.env.SIGNUP_RATE_LIMIT_GLOBAL_MAX = prevGlobalMax;
+    if (prevIpMax === undefined) delete process.env.LOGIN_RATE_LIMIT_IP_MAX;
+    else process.env.LOGIN_RATE_LIMIT_IP_MAX = prevIpMax;
+    if (prevUserMax === undefined) delete process.env.LOGIN_RATE_LIMIT_USER_MAX;
+    else process.env.LOGIN_RATE_LIMIT_USER_MAX = prevUserMax;
   }
 });
 
@@ -412,29 +409,29 @@ test('Input validation rejects invalid types, non-JSON Content-Type, strict bool
       });
       assert.equal(stringPinnedWebhook.status, 400);
 
-      // Weak signup password (< 6 chars)
-      const weakPw = await fetch(`${baseUrl}/api/auth/signup`, {
+      // Weak new password (< 6 chars) rejected on change-password
+      const weakPw = await fetch(`${baseUrl}/api/auth/change-password`, {
         method: 'POST',
         headers,
-        body: JSON.stringify({ username: 'newuser', password: 'short' }),
+        body: JSON.stringify({ currentPassword: 'old-password', newPassword: 'short' }),
       });
       assert.equal(weakPw.status, 400);
 
-      // 6-character signup password is accepted
+      // 6-character password is accepted by validator & change-password
       assert.equal(validatePassword('12345'), 'Password must be between 6 and 128 characters.');
       assert.equal(validatePassword('123456'), null);
-      const validShortPw = await fetch(`${baseUrl}/api/auth/signup`, {
+      const validShortPw = await fetch(`${baseUrl}/api/auth/change-password`, {
         method: 'POST',
         headers,
-        body: JSON.stringify({ username: 'newuser6', password: 'abc123' }),
+        body: JSON.stringify({ currentPassword: 'old-password', newPassword: 'abc123' }),
       });
       assert.notEqual(validShortPw.status, 400);
 
-      // Invalid username
-      const badUser = await fetch(`${baseUrl}/api/auth/signup`, {
+      // Invalid/empty login payload rejected
+      const badUser = await fetch(`${baseUrl}/api/auth/login`, {
         method: 'POST',
         headers,
-        body: JSON.stringify({ username: '../admin', password: 'strong-password-123' }),
+        body: JSON.stringify({ username: '', password: 'strong-password-123' }),
       });
       assert.equal(badUser.status, 400);
 
@@ -528,7 +525,7 @@ test('Input validation rejects invalid types, non-JSON Content-Type, strict bool
   );
 });
 
-test('mapSupabaseRpcError maps PASSWORD_CHANGE_REQUIRED to HTTP 403', () => {
+test('mapSupabaseRpcError maps PASSWORD_CHANGE_REQUIRED and PUBLIC_SIGNUP_DISABLED to HTTP 403', () => {
   const err = mapSupabaseRpcError(400, {
     message: 'PASSWORD_CHANGE_REQUIRED: Password change is required before accessing this resource.',
     code: 'P0001',
@@ -536,6 +533,14 @@ test('mapSupabaseRpcError maps PASSWORD_CHANGE_REQUIRED to HTTP 403', () => {
   assert.equal(err.status, 403);
   assert.equal(err.code, 'PASSWORD_CHANGE_REQUIRED');
   assert.match(err.message, /Password change is required/i);
+
+  const signupDisabledErr = mapSupabaseRpcError(400, {
+    message: 'PUBLIC_SIGNUP_DISABLED: Public registration is disabled.',
+    code: 'P0001',
+  });
+  assert.equal(signupDisabledErr.status, 403);
+  assert.equal(signupDisabledErr.code, 'SIGNUP_DISABLED');
+  assert.match(signupDisabledErr.message, /disabled/i);
 });
 
 test('Mandatory password change BFF flow: login, session restore, route blocking, wrong password, update, and logout', async () => {

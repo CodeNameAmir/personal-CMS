@@ -208,6 +208,7 @@ export const translations = {
     forcedPwRequiredNotice: 'Password update required before continuing',
     forcedPwFooter: 'Your current session will remain active once your new password is saved',
     currentPasswordRequired: 'Please enter your current password.',
+    manualProvisioningNotice: 'Public registration is disabled. Accounts are created by an administrator.',
   },
   fa: {
     appName: 'لاگ‌بوک',
@@ -416,6 +417,7 @@ export const translations = {
     forcedPwRequiredNotice: 'تغییر رمز عبور پیش از ادامه الزامی است',
     forcedPwFooter: 'پس از ذخیره رمز عبور جدید، نشست فعلی شما فعال باقی می‌ماند',
     currentPasswordRequired: 'لطفاً رمز عبور فعلی خود را وارد کنید.',
+    manualProvisioningNotice: 'ثبت‌نام عمومی غیرفعال است و حساب‌ها فقط توسط مدیر ایجاد می‌شوند.',
   },
 } as const;
 

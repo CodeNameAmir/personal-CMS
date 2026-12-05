@@ -94,6 +94,13 @@ export function mapSupabaseRpcError(
     return new BffError(clean, 403, 'PASSWORD_CHANGE_REQUIRED');
   }
 
+  if (msg.includes('PUBLIC_SIGNUP_DISABLED:')) {
+    const clean =
+      msg.replace(/^.*PUBLIC_SIGNUP_DISABLED:\s*/i, '').trim() ||
+      'Public registration is disabled.';
+    return new BffError(clean, 403, 'SIGNUP_DISABLED');
+  }
+
   if (
     code === 'PGRST202' ||
     code === 'PGRST205' ||

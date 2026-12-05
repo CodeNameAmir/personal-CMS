@@ -23,6 +23,7 @@ declare
     'public.lb_cleanup_expired_sessions(integer)',
     'public.lb_require_session(text)',
     'public.lb_require_active_session(text)',
+    'public.lb_signup(text, text)',
     'public.lb_hydrate_log(uuid, uuid)',
     'public.lb_find_or_create_category(uuid, text)',
     'public.lb_sync_log_tags(uuid, uuid, text[])'
@@ -115,17 +116,41 @@ declare
   v_old_session_blocked boolean := false;
   v_bad_webhook_blocked boolean := false;
   v_flood_blocked boolean := false;
+  v_alice_id uuid;
+  v_bob_id uuid;
+  v_signup_disabled boolean := false;
   v_i int;
 begin
-  -- 4a. Public registration creates independent users
-  v_alice := public.lb_signup('sec_alice_01', 'Correct-Horse-Battery-1!');
-  v_bob := public.lb_signup('sec_bob_01', 'Correct-Horse-Battery-2!');
+  -- 4a. Public registration RPC is disabled
+  begin
+    perform public.lb_signup('blocked_public_user', 'Correct-Horse-Battery-1!');
+  exception when others then
+    if sqlerrm like 'PUBLIC_SIGNUP_DISABLED:%' then
+      v_signup_disabled := true;
+    end if;
+  end;
+  if not v_signup_disabled then
+    raise exception 'SECURITY_FAIL: lb_signup is still enabled';
+  end if;
+
+  -- Seed independent test users manually (matching SQL Editor pattern)
+  insert into public.users (username, password_hash, must_change_password)
+  values ('sec_alice_01', public.lb_hash_password('Correct-Horse-Battery-1!'), false)
+  returning id into v_alice_id;
+
+  insert into public.users (username, password_hash, must_change_password)
+  values ('sec_bob_01', public.lb_hash_password('Correct-Horse-Battery-2!'), false)
+  returning id into v_bob_id;
+
+  v_alice := public.lb_login('sec_alice_01', 'Correct-Horse-Battery-1!');
+  v_bob := public.lb_login('sec_bob_01', 'Correct-Horse-Battery-2!');
   v_alice_token := v_alice->>'token';
   v_bob_token := v_bob->>'token';
 
   -- 4b. Case-insensitive username uniqueness rejects mixed-case duplicate
   begin
-    perform public.lb_signup('SEC_ALICE_01', 'Correct-Horse-Battery-3!');
+    insert into public.users (username, password_hash, must_change_password)
+    values ('SEC_ALICE_01', public.lb_hash_password('Correct-Horse-Battery-3!'), false);
   exception when others then
     v_dup_failed := true;
   end;
@@ -206,10 +231,10 @@ begin
     raise exception 'FUNCTIONAL_FAIL: Rotated session token failed lb_me';
   end if;
 
-  -- 4h. DB-level global signup anti-flood blocks burst > 30 within window
-  for v_i in 1..35 loop
+  -- 4h. DB-level login rate limit blocks burst > 12 within window
+  for v_i in 1..15 loop
     begin
-      perform public.lb_signup('flood_user_' || v_i::text, 'Strong-Flood-Password-123!');
+      perform public.lb_login('rate_limit_probe_user', 'Wrong-Password-Attempt-1!');
     exception when others then
       if sqlerrm like 'RATE_LIMITED:%' then
         v_flood_blocked := true;
@@ -218,7 +243,7 @@ begin
     end;
   end loop;
   if not v_flood_blocked then
-    raise exception 'SECURITY_FAIL: DB-level global signup anti-flood limit did not trigger';
+    raise exception 'SECURITY_FAIL: DB-level login rate limit did not trigger';
   end if;
 end $$;
 
