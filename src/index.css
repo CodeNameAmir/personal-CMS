@@ -27,6 +27,12 @@
   --pin-surface: rgba(234, 179, 8, 0.07);
   --danger: #ef4444;
   --success: #22c55e;
+  --logo-bg: #1b1f27;
+  --logo-spine: #232834;
+  --logo-divider: rgba(255, 255, 255, 0.14);
+  --logo-stroke: #cbd5e1;
+  --logo-bar: #d5dce6;
+  --logo-tag: rgba(161, 168, 179, 0.34);
   color-scheme: dark;
 }
 
@@ -46,6 +52,12 @@
   --pin-surface: rgba(245, 158, 11, 0.08);
   --danger: #f87171;
   --success: #34d399;
+  --logo-bg: #162038;
+  --logo-spine: #1e2b4a;
+  --logo-divider: rgba(148, 163, 184, 0.22);
+  --logo-stroke: #cbd5e1;
+  --logo-bar: #d6e0f0;
+  --logo-tag: rgba(148, 163, 184, 0.32);
   color-scheme: dark;
 }
 
@@ -65,6 +77,12 @@
   --pin-surface: rgba(217, 119, 6, 0.07);
   --danger: #dc2626;
   --success: #16a34a;
+  --logo-bg: #ffffff;
+  --logo-spine: #e2e8f0;
+  --logo-divider: #cbd5e1;
+  --logo-stroke: #0f172a;
+  --logo-bar: #0f172a;
+  --logo-tag: #cbd5e1;
   color-scheme: light;
 }
 

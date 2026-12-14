@@ -37,6 +37,7 @@ import {
   updateTag,
 } from './api/client';
 import { AuthScreen } from './components/AuthScreen';
+import { BrandLogo } from './components/BrandLogo';
 import { MandatoryPasswordChangeScreen } from './components/MandatoryPasswordChangeScreen';
 import { LogTable } from './components/LogTable';
 import {
@@ -659,6 +660,7 @@ export default function App() {
             >
               <Menu className="w-4 h-4" />
             </button>
+            <BrandLogo size={26} className="lg:hidden" />
             <h1 className="text-base font-semibold tracking-tight text-[var(--text-primary)] truncate">
               {activeTab === 'stats'
                 ? t('statistics')

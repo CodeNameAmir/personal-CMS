@@ -18,6 +18,7 @@ import {
 import { getTranslator } from '../i18n/translations';
 import type { Category, Language, LogFilters, Tag } from '../types/logbook';
 import { safeHexColor } from '../utils/logFormatters';
+import { BrandLogo } from './BrandLogo';
 
 interface SidebarProps {
   lang: Language;
@@ -90,13 +91,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
         }`}
       >
         {!isCollapsed && (
-          <div className="min-w-0 ps-1">
-            <div className="text-base font-semibold tracking-tight text-[var(--text-primary)] truncate">
-              {t('appName')}
-            </div>
-            <div className="mt-0.5 flex items-center gap-1.5 text-xs text-[var(--text-muted)]">
-              <Cloud className="w-3.5 h-3.5 shrink-0" />
-              <span className="truncate">{t('supabasePostgresLabel')}</span>
+          <div className="flex items-center gap-2.5 min-w-0 ps-1">
+            <BrandLogo size={30} />
+            <div className="min-w-0">
+              <div className="text-base font-semibold tracking-tight text-[var(--text-primary)] truncate">
+                {t('appName')}
+              </div>
+              <div className="mt-0.5 flex items-center gap-1.5 text-xs text-[var(--text-muted)]">
+                <Cloud className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">{t('supabasePostgresLabel')}</span>
+              </div>
             </div>
           </div>
         )}

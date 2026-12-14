@@ -4,6 +4,7 @@ import { ApiError, fetchConfig, fetchSupabaseSchema, login } from '../api/client
 import { getTranslator } from '../i18n/translations';
 import type { AppConfig, Language, ThemeId, UserSession } from '../types/logbook';
 import { MAX_PASSWORD_LENGTH } from '../utils/logFormatters';
+import { BrandLogo } from './BrandLogo';
 
 interface AuthScreenProps {
   theme: ThemeId;
@@ -88,6 +89,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     <div className="min-h-screen flex flex-col justify-between bg-[var(--bg-canvas)] text-[var(--text-primary)] px-4 py-6">
       <header className="w-full max-w-5xl mx-auto flex items-center justify-between gap-4">
         <div className="flex items-center gap-2.5">
+          <BrandLogo size={30} />
           <span className="text-lg font-semibold tracking-tight">{t('appName')}</span>
         </div>
 
