@@ -823,6 +823,26 @@ export default function App() {
               <span className="hidden sm:inline">{t('addLog')}</span>
             </button>
 
+            <button
+              type="button"
+              onClick={handleManualRefresh}
+              disabled={refreshingLogs}
+              aria-label={t('refreshLogs')}
+              title={t('refreshLogs')}
+              className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 ${
+                justRefreshed
+                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-400'
+                  : 'border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
+              }`}
+            >
+              {justRefreshed ? (
+                <Check className="w-3.5 h-3.5 shrink-0 animate-copy-pop" />
+              ) : (
+                <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${refreshingLogs ? 'animate-spin' : ''}`} />
+              )}
+              <span className="hidden sm:inline">{t('refreshLogs')}</span>
+            </button>
+
             {/* User account menu */}
             <div className="relative">
               <button
@@ -944,26 +964,6 @@ export default function App() {
                   >
                     <Pin className="w-3.5 h-3.5" />
                     <span>{t('pinned')}</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={handleManualRefresh}
-                    disabled={refreshingLogs}
-                    aria-label={t('refreshLogs')}
-                    title={t('refreshLogs')}
-                    className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap disabled:opacity-50 ${
-                      justRefreshed
-                        ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-400'
-                        : 'border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
-                    }`}
-                  >
-                    {justRefreshed ? (
-                      <Check className="w-3.5 h-3.5 shrink-0 animate-copy-pop" />
-                    ) : (
-                      <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${refreshingLogs ? 'animate-spin' : ''}`} />
-                    )}
-                    <span className="hidden sm:inline">{t('refreshLogs')}</span>
                   </button>
 
                   {hasActiveFilters && (
