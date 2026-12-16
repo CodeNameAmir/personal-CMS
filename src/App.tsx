@@ -49,6 +49,7 @@ import {
 } from './components/Modals';
 import { Sidebar } from './components/Sidebar';
 import { StatsView } from './components/StatsView';
+import { WorkspaceShellSkeleton } from './components/WorkspaceSkeleton';
 import { getTranslator } from './i18n/translations';
 import type {
   Category,
@@ -723,9 +724,11 @@ export default function App() {
 
   if (routeState.kind === 'loading') {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-[var(--bg-canvas)] text-[var(--text-secondary)] text-sm">
-        {t('pleaseWait')}
-      </div>
+      <WorkspaceShellSkeleton
+        collapsed={sidebarCollapsed}
+        isStatsRoute={pathname === '/stats'}
+        loadingLabel={t('pleaseWait')}
+      />
     );
   }
 

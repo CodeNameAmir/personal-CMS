@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { getTranslator } from '../i18n/translations';
 import type { Language, LogStats } from '../types/logbook';
 import { safeHexColor } from '../utils/logFormatters';
+import { StatsSkeleton } from './WorkspaceSkeleton';
 
 interface StatsViewProps {
   lang: Language;
@@ -22,16 +23,7 @@ export const StatsView: React.FC<StatsViewProps> = ({
   const [hoveredDay, setHoveredDay] = useState<{ day: string; count: number } | null>(null);
 
   if (loading && !stats) {
-    return (
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-        {Array.from({ length: 4 }).map((_, i) => (
-          <div
-            key={i}
-            className="h-24 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] animate-pulse"
-          />
-        ))}
-      </div>
-    );
+    return <StatsSkeleton />;
   }
 
   if (!stats) return null;

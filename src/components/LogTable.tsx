@@ -19,6 +19,7 @@ import {
 import { getTranslator } from '../i18n/translations';
 import type { Category, Language, LogEntry } from '../types/logbook';
 import { formatExactTime, formatRelativeTime, safeHexColor } from '../utils/logFormatters';
+import { LogTableSkeleton } from './WorkspaceSkeleton';
 
 interface LogTableProps {
   lang: Language;
@@ -365,16 +366,7 @@ export const LogTable: React.FC<LogTableProps> = ({
       {/* Main data container */}
       <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] overflow-hidden">
         {loading ? (
-          <div className="divide-y divide-[var(--border-hairline)]">
-            {Array.from({ length: 5 }).map((_, idx) => (
-              <div key={idx} className="px-4 py-3.5 flex items-center gap-4 animate-pulse">
-                <div className="w-4 h-4 rounded bg-[var(--bg-elevated)]" />
-                <div className="w-24 h-4 rounded bg-[var(--bg-elevated)]" />
-                <div className="flex-1 h-4 rounded bg-[var(--bg-elevated)]" />
-                <div className="w-20 h-4 rounded bg-[var(--bg-elevated)]" />
-              </div>
-            ))}
-          </div>
+          <LogTableSkeleton rows={6} embedded />
         ) : logs.length === 0 ? (
           <div className="py-16 px-6 text-center">
             <FileText className="w-10 h-10 mx-auto text-[var(--text-muted)] opacity-50 mb-3" />
