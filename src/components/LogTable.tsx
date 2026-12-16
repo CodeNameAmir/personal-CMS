@@ -366,7 +366,7 @@ export const LogTable: React.FC<LogTableProps> = ({
       {/* Main data container */}
       <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] overflow-hidden">
         {loading ? (
-          <LogTableSkeleton rows={6} embedded />
+          <LogTableSkeleton lang={lang} rows={6} embedded />
         ) : logs.length === 0 ? (
           <div className="py-16 px-6 text-center">
             <FileText className="w-10 h-10 mx-auto text-[var(--text-muted)] opacity-50 mb-3" />

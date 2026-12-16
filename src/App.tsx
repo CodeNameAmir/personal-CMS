@@ -725,9 +725,9 @@ export default function App() {
   if (routeState.kind === 'loading') {
     return (
       <WorkspaceShellSkeleton
+        lang={lang}
         collapsed={sidebarCollapsed}
         isStatsRoute={pathname === '/stats'}
-        loadingLabel={t('pleaseWait')}
       />
     );
   }
@@ -789,6 +789,7 @@ export default function App() {
         onToggleCollapse={handleToggleSidebarCollapse}
         mobileOpen={mobileSidebarOpen}
         onCloseMobile={() => setMobileSidebarOpen(false)}
+        loading={loadingLogs}
       />
 
       <div className="flex-1 min-w-0 flex flex-col">

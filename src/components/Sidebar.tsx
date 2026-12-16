@@ -19,6 +19,7 @@ import { getTranslator } from '../i18n/translations';
 import type { Category, Language, LogFilters, Tag } from '../types/logbook';
 import { safeHexColor } from '../utils/logFormatters';
 import { BrandLogo } from './BrandLogo';
+import { SidebarCategoriesSkeleton, SidebarTagsSkeleton } from './WorkspaceSkeleton';
 
 interface SidebarProps {
   lang: Language;
@@ -39,6 +40,7 @@ interface SidebarProps {
   onToggleCollapse: () => void;
   mobileOpen: boolean;
   onCloseMobile: () => void;
+  loading?: boolean;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -60,6 +62,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onToggleCollapse,
   mobileOpen,
   onCloseMobile,
+  loading = false,
 }) => {
   const t = getTranslator(lang);
 
@@ -242,7 +245,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </button>
           </div>
 
-          {isCollapsed ? (
+          {loading && categories.length === 0 ? (
+            <SidebarCategoriesSkeleton collapsed={isCollapsed} />
+          ) : isCollapsed ? (
             <div className="space-y-1 flex flex-col items-center">
               {categories.map((cat) => {
                 const active = activeTab === 'logs' && filters.categoryId === cat.id;
@@ -375,7 +380,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
             </div>
           )}
 
-          {isCollapsed ? (
+          {loading && tags.length === 0 ? (
+            <SidebarTagsSkeleton collapsed={isCollapsed} />
+          ) : isCollapsed ? (
             <div className="space-y-1 flex flex-col items-center">
               {tags.slice(0, 8).map((tag) => {
                 const selected = filters.selectedTags.includes(tag.name);
