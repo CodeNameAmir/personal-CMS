@@ -472,6 +472,13 @@ export const LogDetailModal: React.FC<LogDetailModalProps> = ({
   onFilterTag,
 }) => {
   const t = getTranslator(lang);
+  const [copiedDetail, setCopiedDetail] = useState(false);
+
+  const handleCopyDetail = () => {
+    onCopy(log.message);
+    setCopiedDetail(true);
+    window.setTimeout(() => setCopiedDetail(false), 1800);
+  };
 
   return (
     <ModalShell
@@ -493,11 +500,31 @@ export const LogDetailModal: React.FC<LogDetailModalProps> = ({
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() => onCopy(log.message)}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-hover)]"
+              onClick={handleCopyDetail}
+              className={`inline-grid items-center justify-items-center px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap ${
+                copiedDetail
+                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-400'
+                  : 'border-[var(--border-hairline)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-hover)]'
+              }`}
             >
-              <Copy className="w-3.5 h-3.5" />
-              <span>{t('copyText')}</span>
+              <span
+                aria-hidden={copiedDetail}
+                className={`col-start-1 row-start-1 inline-flex items-center gap-1.5 transition-[opacity,transform] duration-200 ${
+                  copiedDetail ? 'opacity-0 scale-90 pointer-events-none' : 'opacity-100 scale-100'
+                }`}
+              >
+                <Copy className="w-3.5 h-3.5 shrink-0" />
+                <span>{t('copyText')}</span>
+              </span>
+              <span
+                aria-hidden={!copiedDetail}
+                className={`col-start-1 row-start-1 inline-flex items-center gap-1.5 transition-[opacity,transform] duration-200 ${
+                  copiedDetail ? 'opacity-100 scale-100' : 'opacity-0 scale-90 pointer-events-none'
+                }`}
+              >
+                <Check className="w-3.5 h-3.5 shrink-0 animate-copy-pop" />
+                <span>{t('copied')}</span>
+              </span>
             </button>
             <button
               type="button"

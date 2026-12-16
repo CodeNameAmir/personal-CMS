@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Check,
   ChevronDown,
   LogOut,
   Menu,
@@ -165,6 +166,8 @@ export default function App() {
   const [stats, setStats] = useState<LogStats | null>(null);
   const [loadingLogs, setLoadingLogs] = useState(false);
   const [refreshingLogs, setRefreshingLogs] = useState(false);
+  const [justRefreshed, setJustRefreshed] = useState(false);
+  const refreshFlashTimerRef = useRef<number | null>(null);
 
   const [filters, setFilters] = useState<LogFilters>(EMPTY_FILTERS);
   const [searchDraft, setSearchDraft] = useState('');
@@ -380,11 +383,27 @@ export default function App() {
     };
   }, [user, loadWorkspaceData]);
 
+  useEffect(() => {
+    return () => {
+      if (refreshFlashTimerRef.current !== null) {
+        window.clearTimeout(refreshFlashTimerRef.current);
+      }
+    };
+  }, []);
+
   const handleManualRefresh = async () => {
     if (refreshingLogs) return;
     setRefreshingLogs(true);
     try {
       await loadWorkspaceData({ silent: true });
+      setJustRefreshed(true);
+      if (refreshFlashTimerRef.current !== null) {
+        window.clearTimeout(refreshFlashTimerRef.current);
+      }
+      refreshFlashTimerRef.current = window.setTimeout(() => {
+        setJustRefreshed(false);
+        refreshFlashTimerRef.current = null;
+      }, 1500);
     } finally {
       setRefreshingLogs(false);
     }
@@ -922,9 +941,17 @@ export default function App() {
                     disabled={refreshingLogs}
                     aria-label={t('refreshLogs')}
                     title={t('refreshLogs')}
-                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50 transition-colors whitespace-nowrap"
+                    className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap disabled:opacity-50 ${
+                      justRefreshed
+                        ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-400'
+                        : 'border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
+                    }`}
                   >
-                    <RefreshCw className={`w-3.5 h-3.5 ${refreshingLogs ? 'animate-spin' : ''}`} />
+                    {justRefreshed ? (
+                      <Check className="w-3.5 h-3.5 shrink-0 animate-copy-pop" />
+                    ) : (
+                      <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${refreshingLogs ? 'animate-spin' : ''}`} />
+                    )}
                     <span className="hidden sm:inline">{t('refreshLogs')}</span>
                   </button>
 

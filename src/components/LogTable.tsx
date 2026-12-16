@@ -92,12 +92,17 @@ export const LogTable: React.FC<LogTableProps> = ({
   const [bulkTagInput, setBulkTagInput] = useState('');
   const [bulkCategory, setBulkCategory] = useState('');
   const [copiedSelected, setCopiedSelected] = useState(false);
+  const [exportedBulkFormat, setExportedBulkFormat] = useState<'json' | 'csv' | null>(null);
   const copiedTimerRef = useRef<number | null>(null);
+  const exportedTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     return () => {
       if (copiedTimerRef.current !== null) {
         window.clearTimeout(copiedTimerRef.current);
+      }
+      if (exportedTimerRef.current !== null) {
+        window.clearTimeout(exportedTimerRef.current);
       }
     };
   }, []);
@@ -105,6 +110,9 @@ export const LogTable: React.FC<LogTableProps> = ({
   useEffect(() => {
     if (selectedIds.length === 0) {
       setCopiedSelected(false);
+      setExportedBulkFormat(null);
+      setBulkCategory('');
+      setBulkTagInput('');
     }
   }, [selectedIds.length]);
 
@@ -119,6 +127,18 @@ export const LogTable: React.FC<LogTableProps> = ({
       setCopiedSelected(false);
       copiedTimerRef.current = null;
     }, 2000);
+  };
+
+  const handleExportBulkClick = (format: 'json' | 'csv') => {
+    onExportSelected(format);
+    setExportedBulkFormat(format);
+    if (exportedTimerRef.current !== null) {
+      window.clearTimeout(exportedTimerRef.current);
+    }
+    exportedTimerRef.current = window.setTimeout(() => {
+      setExportedBulkFormat(null);
+      exportedTimerRef.current = null;
+    }, 1500);
   };
 
   useEffect(() => {
@@ -211,24 +231,40 @@ export const LogTable: React.FC<LogTableProps> = ({
             >
               {t('unpin')}
             </button>
-            <select
-              aria-label={t('moveCategory')}
-              value={bulkCategory}
-              onChange={(e) => {
-                const val = e.target.value;
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!bulkCategory) return;
+                onBulkAction({
+                  type: 'category',
+                  category_id: bulkCategory === '__none__' ? null : bulkCategory,
+                });
                 setBulkCategory('');
-                if (val) onBulkAction({ type: 'category', category_id: val === '__none__' ? null : val });
               }}
-              className="px-2.5 py-1 text-xs rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-primary)]"
+              className="flex items-center gap-1"
             >
-              <option value="">{t('moveCategory')}</option>
-              <option value="__none__">{t('uncategorized')}</option>
-              {categories.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.name}
-                </option>
-              ))}
-            </select>
+              <select
+                aria-label={t('moveCategory')}
+                value={bulkCategory}
+                onChange={(e) => setBulkCategory(e.target.value)}
+                className="px-2.5 py-1 text-xs rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-primary)]"
+              >
+                <option value="">{t('moveCategory')}</option>
+                <option value="__none__">{t('uncategorized')}</option>
+                {categories.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.name}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="submit"
+                disabled={!bulkCategory}
+                className="px-2.5 py-1 text-xs font-medium rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
+              >
+                {t('apply')}
+              </button>
+            </form>
             <form
               onSubmit={(e) => {
                 e.preventDefault();
@@ -249,7 +285,8 @@ export const LogTable: React.FC<LogTableProps> = ({
               />
               <button
                 type="submit"
-                className="px-2.5 py-1 text-xs font-medium rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)]"
+                disabled={!bulkTagInput.trim()}
+                className="px-2.5 py-1 text-xs font-medium rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
               >
                 {t('apply')}
               </button>
@@ -257,35 +294,61 @@ export const LogTable: React.FC<LogTableProps> = ({
             <button
               type="button"
               onClick={handleCopySelectedClick}
-              className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md border transition-[colors,transform,border-color,background-color] duration-200 active:scale-95 whitespace-nowrap ${
+              className={`inline-grid items-center justify-items-center px-2.5 py-1 text-xs font-medium rounded-md border transition-[color,background-color,border-color,transform] duration-200 whitespace-nowrap ${
                 copiedSelected
                   ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-400'
                   : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-[var(--text-primary)]'
               }`}
             >
-              {copiedSelected ? (
-                <Check className="w-3 h-3 animate-copy-pop" />
-              ) : (
-                <Copy className="w-3 h-3" />
-              )}
-              <span className={copiedSelected ? 'animate-copy-pop' : ''}>
-                {copiedSelected ? t('copied') : t('copySelectedJson')}
+              <span
+                aria-hidden={copiedSelected}
+                className={`col-start-1 row-start-1 inline-flex items-center gap-1 transition-[opacity,transform] duration-200 ${
+                  copiedSelected ? 'opacity-0 scale-90 pointer-events-none' : 'opacity-100 scale-100'
+                }`}
+              >
+                <Copy className="w-3 h-3 shrink-0" />
+                <span>{t('copySelectedJson')}</span>
+              </span>
+              <span
+                aria-hidden={!copiedSelected}
+                className={`col-start-1 row-start-1 inline-flex items-center gap-1 transition-[opacity,transform] duration-200 ${
+                  copiedSelected ? 'opacity-100 scale-100' : 'opacity-0 scale-90 pointer-events-none'
+                }`}
+              >
+                <Check className="w-3 h-3 shrink-0 animate-copy-pop" />
+                <span>{t('copied')}</span>
               </span>
             </button>
             <button
               type="button"
-              onClick={() => onExportSelected('json')}
-              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] transition-colors whitespace-nowrap"
+              onClick={() => handleExportBulkClick('json')}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md border transition-colors whitespace-nowrap ${
+                exportedBulkFormat === 'json'
+                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-400'
+                  : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)]'
+              }`}
             >
-              <Download className="w-3 h-3" />
+              {exportedBulkFormat === 'json' ? (
+                <Check className="w-3 h-3 shrink-0 animate-copy-pop" />
+              ) : (
+                <Download className="w-3 h-3 shrink-0" />
+              )}
               <span>{t('exportJson')}</span>
             </button>
             <button
               type="button"
-              onClick={() => onExportSelected('csv')}
-              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] transition-colors whitespace-nowrap"
+              onClick={() => handleExportBulkClick('csv')}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md border transition-colors whitespace-nowrap ${
+                exportedBulkFormat === 'csv'
+                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-400'
+                  : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)]'
+              }`}
             >
-              <Download className="w-3 h-3" />
+              {exportedBulkFormat === 'csv' ? (
+                <Check className="w-3 h-3 shrink-0 animate-copy-pop" />
+              ) : (
+                <Download className="w-3 h-3 shrink-0" />
+              )}
               <span>{t('exportCsv')}</span>
             </button>
             <button
