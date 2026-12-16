@@ -1,12 +1,14 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
+  CheckCircle2,
   Copy,
   Download,
   FileUp,
   Folder,
   Hash,
+  Info,
   KeyRound,
   Pencil,
   Pin,
@@ -46,6 +48,8 @@ import {
   formatExactTime,
   formatRelativeTime,
   isValidHexColor,
+  parseImportCSV,
+  parseImportJSON,
   parseTagInput,
   safeHexColor,
 } from '../utils/logFormatters';
@@ -790,6 +794,12 @@ interface ImportPanelProps {
   renderAction?: (triggerUpload: () => void, importing: boolean) => React.ReactNode;
 }
 
+function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  const kb = bytes / 1024;
+  return kb < 1024 ? `${kb.toFixed(1)} KB` : `${(kb / 1024).toFixed(2)} MB`;
+}
+
 const ImportPanel: React.FC<ImportPanelProps> = ({
   lang,
   initialFormat = 'json',
@@ -799,10 +809,68 @@ const ImportPanel: React.FC<ImportPanelProps> = ({
   const t = getTranslator(lang);
   const [format, setFormat] = useState<'json' | 'csv'>(initialFormat);
   const [file, setFile] = useState<File | null>(null);
+  const [fileText, setFileText] = useState('');
   const [pasted, setPasted] = useState('');
   const [importing, setImporting] = useState(false);
   const [result, setResult] = useState<ImportResult | null>(null);
   const [error, setError] = useState('');
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const resultContainerRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (result) {
+      resultContainerRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+  }, [result]);
+
+  const rawSource = file ? fileText : pasted;
+
+  const prePreview = useMemo(() => {
+    const trimmed = rawSource.trim();
+    if (!trimmed) return null;
+    const parsed = format === 'csv' ? parseImportCSV(trimmed) : parseImportJSON(trimmed);
+    const categories = Array.from(new Set(parsed.records.map((r) => r.category)));
+    const tags = Array.from(new Set(parsed.records.flatMap((r) => r.tags)));
+    const pinnedCount = parsed.records.filter((r) => r.pinned).length;
+    return {
+      records: parsed.records,
+      errors: parsed.errors,
+      categories,
+      tags,
+      pinnedCount,
+    };
+  }, [rawSource, format]);
+
+  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const selected = e.target.files?.[0] || null;
+    setError('');
+    setResult(null);
+    setFile(selected);
+    if (!selected) {
+      setFileText('');
+      return;
+    }
+    const lowerName = selected.name.toLowerCase();
+    if (lowerName.endsWith('.csv')) {
+      setFormat('csv');
+    } else if (lowerName.endsWith('.json')) {
+      setFormat('json');
+    }
+    try {
+      const content = await selected.text();
+      setFileText(content);
+    } catch {
+      setFileText('');
+    }
+  };
+
+  const handleClearFile = () => {
+    setFile(null);
+    setFileText('');
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
+    }
+  };
 
   const handleUpload = async () => {
     setError('');
@@ -821,6 +889,20 @@ const ImportPanel: React.FC<ImportPanelProps> = ({
       setImporting(false);
     }
   };
+
+  const totalCount = result
+    ? result.total ?? result.imported + result.skipped + result.failed
+    : 0;
+
+  const resultHeadline = result
+    ? result.imported === 1
+      ? t('importSingleSuccessTitle')
+      : result.imported > 1
+        ? `${result.imported} ${t('importSuccessTitle')}`
+        : result.skipped > 0 && result.failed === 0
+          ? t('importNoneAddedDuplicates')
+          : t('importFailedTitle')
+    : '';
 
   return (
     <div className="space-y-4">
@@ -844,12 +926,33 @@ const ImportPanel: React.FC<ImportPanelProps> = ({
           {t('selectFileLabel')}
         </label>
         <input
+          ref={fileInputRef}
           id="import-file"
           type="file"
           accept=".json,.csv,text/csv,application/json"
-          onChange={(e) => setFile(e.target.files?.[0] || null)}
+          onChange={handleFileChange}
           className="w-full text-xs text-[var(--text-secondary)] file:me-3 file:py-1.5 file:px-3 file:rounded-md file:border file:border-[var(--border-hairline)] file:bg-[var(--bg-elevated)] file:text-xs file:font-medium file:text-[var(--text-primary)]"
         />
+        {file && (
+          <div className="mt-2 flex items-center justify-between gap-2 px-3 py-1.5 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="text-[var(--text-muted)] shrink-0">{t('importFileSelected')}:</span>
+              <span dir="ltr" className="font-mono text-[var(--text-primary)] truncate">
+                {file.name}
+              </span>
+              <span dir="ltr" className="font-mono text-[11px] text-[var(--text-muted)] shrink-0">
+                ({formatFileSize(file.size)})
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={handleClearFile}
+              className="text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] shrink-0"
+            >
+              {t('clear')}
+            </button>
+          </div>
+        )}
       </div>
 
       <div>
@@ -871,39 +974,70 @@ const ImportPanel: React.FC<ImportPanelProps> = ({
         />
       </div>
 
-      {error && (
-        <div className="px-3 py-2 rounded-lg text-xs bg-red-500/10 border border-red-500/30 text-red-400">
-          {error}
-        </div>
-      )}
-
-      {result && (
-        <div className="p-3.5 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)] space-y-2 text-xs">
-          <div className="flex justify-between">
-            <span className="text-[var(--text-secondary)]">{t('importedLabel')}</span>
-            <span className="font-mono tabular-nums text-emerald-400 font-semibold">
-              {result.imported}
+      {/* Live pre-import parse preview */}
+      {prePreview && !result && (
+        <div className="p-3 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)] space-y-2 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-medium text-[var(--text-primary)]">
+              {t('importReadySummaryPrefix')}{' '}
+              <span className="font-mono tabular-nums text-[var(--accent)] font-semibold">
+                {prePreview.records.length}
+              </span>{' '}
+              {t('logsWord')}
             </span>
+            <div className="flex flex-wrap items-center gap-3 text-[11px] text-[var(--text-secondary)]">
+              <span>
+                {t('categories')}:{' '}
+                <strong className="font-mono tabular-nums text-[var(--text-primary)]">
+                  {prePreview.categories.length}
+                </strong>
+              </span>
+              <span>
+                {t('tags')}:{' '}
+                <strong className="font-mono tabular-nums text-[var(--text-primary)]">
+                  {prePreview.tags.length}
+                </strong>
+              </span>
+              {prePreview.pinnedCount > 0 && (
+                <span>
+                  {t('importPinnedDetected')}:{' '}
+                  <strong className="font-mono tabular-nums text-[var(--text-primary)]">
+                    {prePreview.pinnedCount}
+                  </strong>
+                </span>
+              )}
+            </div>
           </div>
-          <div className="flex justify-between">
-            <span className="text-[var(--text-secondary)]">{t('skippedLabel')}</span>
-            <span className="font-mono tabular-nums text-amber-400 font-semibold">
-              {result.skipped}
-            </span>
-          </div>
-          <div className="flex justify-between">
-            <span className="text-[var(--text-secondary)]">{t('failedLabel')}</span>
-            <span className="font-mono tabular-nums text-red-400 font-semibold">
-              {result.failed}
-            </span>
-          </div>
-          {result.errors.length > 0 && (
-            <div className="pt-2 border-t border-[var(--border-hairline)] text-[11px] text-[var(--text-muted)] max-h-24 overflow-y-auto space-y-1">
-              {result.errors.map((err, i) => (
-                <div key={i}>{err}</div>
+          {prePreview.categories.length > 0 && (
+            <div className="flex flex-wrap gap-1.5">
+              {prePreview.categories.slice(0, 6).map((cat) => (
+                <span
+                  key={cat}
+                  className="px-2 py-0.5 rounded bg-[var(--bg-elevated)] border border-[var(--border-hairline)] text-[11px] text-[var(--text-secondary)]"
+                >
+                  {cat}
+                </span>
+              ))}
+              {prePreview.categories.length > 6 && (
+                <span className="text-[11px] text-[var(--text-muted)]">
+                  +{prePreview.categories.length - 6}
+                </span>
+              )}
+            </div>
+          )}
+          {prePreview.errors.length > 0 && (
+            <div className="pt-1.5 border-t border-[var(--border-hairline)] text-[11px] text-amber-400 space-y-0.5 max-h-20 overflow-y-auto">
+              {prePreview.errors.slice(0, 5).map((errItem, idx) => (
+                <div key={idx}>{errItem}</div>
               ))}
             </div>
           )}
+        </div>
+      )}
+
+      {error && (
+        <div className="px-3 py-2 rounded-lg text-xs bg-red-500/10 border border-red-500/30 text-red-400">
+          {error}
         </div>
       )}
 
@@ -920,6 +1054,142 @@ const ImportPanel: React.FC<ImportPanelProps> = ({
             <FileUp className="w-3.5 h-3.5" />
             <span>{importing ? t('importing') : t('importData')}</span>
           </button>
+        </div>
+      )}
+
+      {result && (
+        <div
+          ref={resultContainerRef}
+          className="p-3.5 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-strong)] space-y-3 text-xs animate-copy-pop"
+        >
+          {/* Prominent Status Banner */}
+          <div
+            className={`flex items-center gap-2.5 px-3 py-2.5 rounded-lg border text-xs font-medium ${
+              result.imported > 0
+                ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-400'
+                : result.skipped > 0 && result.failed === 0
+                  ? 'bg-amber-500/10 border-amber-500/30 text-amber-400'
+                  : 'bg-red-500/10 border-red-500/30 text-red-400'
+            }`}
+          >
+            {result.imported > 0 ? (
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+            ) : result.skipped > 0 && result.failed === 0 ? (
+              <Info className="w-4 h-4 shrink-0" />
+            ) : (
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+            )}
+            <span>{resultHeadline}</span>
+          </div>
+
+          {/* 4-Column Stat Strip */}
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+            <div className="px-2.5 py-2 rounded-md bg-[var(--bg-elevated)] border border-[var(--border-hairline)]">
+              <div className="text-[11px] text-[var(--text-muted)]">{t('importTotalRecords')}</div>
+              <div className="mt-0.5 text-sm font-mono tabular-nums font-semibold text-[var(--text-primary)]">
+                {totalCount}
+              </div>
+            </div>
+            <div className="px-2.5 py-2 rounded-md bg-[var(--bg-elevated)] border border-[var(--border-hairline)]">
+              <div className="text-[11px] text-[var(--text-muted)]">{t('importedLabel')}</div>
+              <div className="mt-0.5 text-sm font-mono tabular-nums font-semibold text-emerald-400">
+                {result.imported}
+              </div>
+            </div>
+            <div className="px-2.5 py-2 rounded-md bg-[var(--bg-elevated)] border border-[var(--border-hairline)]">
+              <div className="text-[11px] text-[var(--text-muted)]">{t('skippedLabel')}</div>
+              <div className="mt-0.5 text-sm font-mono tabular-nums font-semibold text-amber-400">
+                {result.skipped}
+              </div>
+            </div>
+            <div className="px-2.5 py-2 rounded-md bg-[var(--bg-elevated)] border border-[var(--border-hairline)]">
+              <div className="text-[11px] text-[var(--text-muted)]">{t('failedLabel')}</div>
+              <div className="mt-0.5 text-sm font-mono tabular-nums font-semibold text-red-400">
+                {result.failed}
+              </div>
+            </div>
+          </div>
+
+          {/* Detected Categories & Tags */}
+          {((result.categories && result.categories.length > 0) ||
+            (result.tags && result.tags.length > 0)) && (
+            <div className="space-y-1.5 pt-1 border-t border-[var(--border-hairline)]">
+              {result.categories && result.categories.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11px] text-[var(--text-muted)]">{t('categories')}:</span>
+                  {result.categories.map((cat) => (
+                    <span
+                      key={cat}
+                      className="px-2 py-0.5 rounded bg-[var(--bg-elevated)] border border-[var(--border-hairline)] text-[11px] text-[var(--text-secondary)]"
+                    >
+                      {cat}
+                    </span>
+                  ))}
+                </div>
+              )}
+              {result.tags && result.tags.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11px] text-[var(--text-muted)]">{t('tags')}:</span>
+                  {result.tags.map((tag) => (
+                    <span
+                      key={tag}
+                      dir="ltr"
+                      className="px-2 py-0.5 rounded bg-[var(--bg-elevated)] border border-[var(--border-hairline)] font-mono text-[11px] text-[var(--text-secondary)]"
+                    >
+                      #{tag}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Records Preview List */}
+          {result.previewRecords && result.previewRecords.length > 0 && (
+            <div className="space-y-1.5 pt-1 border-t border-[var(--border-hairline)]">
+              <div className="text-[11px] font-medium text-[var(--text-secondary)]">
+                {t('importPreviewTitle')} ({result.previewRecords.length})
+              </div>
+              <div className="max-h-40 overflow-y-auto divide-y divide-[var(--border-hairline)] rounded-md border border-[var(--border-hairline)] bg-[var(--bg-elevated)]">
+                {result.previewRecords.map((rec, idx) => (
+                  <div key={idx} className="px-2.5 py-2 space-y-1">
+                    <div className="flex items-start justify-between gap-2">
+                      <p className="text-xs text-[var(--text-primary)] line-clamp-2 break-words">
+                        {rec.message}
+                      </p>
+                      {rec.pinned && (
+                        <Pin className="w-3 h-3 text-[var(--accent)] shrink-0 mt-0.5" />
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-muted)]">
+                      <span className="px-1.5 py-0.5 rounded bg-[var(--bg-canvas)] border border-[var(--border-hairline)]">
+                        {rec.category}
+                      </span>
+                      {rec.tags.map((tg) => (
+                        <span key={tg} dir="ltr" className="font-mono">
+                          #{tg}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Errors List */}
+          {result.errors.length > 0 && (
+            <div className="pt-2 border-t border-[var(--border-hairline)] space-y-1">
+              <div className="text-[11px] font-medium text-red-400">
+                {t('importErrorsTitle')} ({result.errors.length})
+              </div>
+              <div className="text-[11px] text-red-300/90 max-h-24 overflow-y-auto space-y-1">
+                {result.errors.map((errItem, i) => (
+                  <div key={i}>{errItem}</div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       )}
     </div>
@@ -988,6 +1258,7 @@ interface AccountModalProps {
   categories: Category[];
   tags: Tag[];
   hasActiveFilters: boolean;
+  exportCount?: number;
   onOpenNewCategory: () => void;
   onEditCategory: (cat: Category) => void;
   onDeleteCategory: (cat: Category) => void;
@@ -1013,6 +1284,7 @@ export const AccountModal: React.FC<AccountModalProps> = ({
   categories,
   tags,
   hasActiveFilters,
+  exportCount,
   onOpenNewCategory,
   onEditCategory,
   onDeleteCategory,
@@ -1030,6 +1302,7 @@ export const AccountModal: React.FC<AccountModalProps> = ({
   const t = getTranslator(lang);
   const [activeTab, setActiveTab] = useState<'general' | 'taxonomy' | 'data' | 'webhooks'>('general');
   const [exportingFormat, setExportingFormat] = useState<'json' | 'csv' | null>(null);
+  const [exportedFeedback, setExportedFeedback] = useState<'json' | 'csv' | null>(null);
 
   // Password form state
   const [currentPass, setCurrentPass] = useState('');
@@ -1179,6 +1452,10 @@ export const AccountModal: React.FC<AccountModalProps> = ({
     setExportingFormat(format);
     try {
       await onExport(format);
+      setExportedFeedback(format);
+      setTimeout(() => {
+        setExportedFeedback((prev) => (prev === format ? null : prev));
+      }, 2000);
     } finally {
       setExportingFormat(null);
     }
@@ -1550,7 +1827,14 @@ export const AccountModal: React.FC<AccountModalProps> = ({
             {/* Export */}
             <div className="p-4 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)] space-y-3">
               <div>
-                <h3 className="text-xs font-semibold text-[var(--text-primary)]">{t('exportDataTitle')}</h3>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-xs font-semibold text-[var(--text-primary)]">{t('exportDataTitle')}</h3>
+                  {typeof exportCount === 'number' && (
+                    <span className="text-[11px] font-mono tabular-nums text-[var(--text-muted)]">
+                      {t('exportCountPrefix')} {exportCount}
+                    </span>
+                  )}
+                </div>
                 <p className="mt-0.5 text-xs text-[var(--text-secondary)]">{t('exportDataDesc')}</p>
                 {hasActiveFilters && (
                   <p className="mt-1 text-[11px] text-[var(--text-muted)]">{t('exportFilteredNote')}</p>
@@ -1561,19 +1845,59 @@ export const AccountModal: React.FC<AccountModalProps> = ({
                   type="button"
                   disabled={exportingFormat !== null}
                   onClick={() => handleExportClick('json')}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                  className={`inline-grid items-center px-3.5 py-2 text-xs font-medium rounded-lg border bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] disabled:opacity-50 ${
+                    exportedFeedback === 'json'
+                      ? 'border-emerald-500/40 text-emerald-400 animate-copy-pop'
+                      : 'border-[var(--border-strong)]'
+                  }`}
                 >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>{exportingFormat === 'json' ? t('pleaseWait') : t('exportJson')}</span>
+                  <span
+                    aria-hidden={exportedFeedback === 'json'}
+                    className={`col-start-1 row-start-1 inline-flex items-center justify-center gap-1.5 whitespace-nowrap ${
+                      exportedFeedback === 'json' ? 'invisible' : ''
+                    }`}
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>{exportingFormat === 'json' ? t('pleaseWait') : t('exportJson')}</span>
+                  </span>
+                  <span
+                    aria-hidden={exportedFeedback !== 'json'}
+                    className={`col-start-1 row-start-1 inline-flex items-center justify-center gap-1.5 whitespace-nowrap text-emerald-400 ${
+                      exportedFeedback === 'json' ? '' : 'invisible'
+                    }`}
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    <span>{t('exportedLabel')}</span>
+                  </span>
                 </button>
                 <button
                   type="button"
                   disabled={exportingFormat !== null}
                   onClick={() => handleExportClick('csv')}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                  className={`inline-grid items-center px-3.5 py-2 text-xs font-medium rounded-lg border bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] disabled:opacity-50 ${
+                    exportedFeedback === 'csv'
+                      ? 'border-emerald-500/40 text-emerald-400 animate-copy-pop'
+                      : 'border-[var(--border-strong)]'
+                  }`}
                 >
-                  <Download className="w-3.5 h-3.5" />
-                  <span>{exportingFormat === 'csv' ? t('pleaseWait') : t('exportCsv')}</span>
+                  <span
+                    aria-hidden={exportedFeedback === 'csv'}
+                    className={`col-start-1 row-start-1 inline-flex items-center justify-center gap-1.5 whitespace-nowrap ${
+                      exportedFeedback === 'csv' ? 'invisible' : ''
+                    }`}
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>{exportingFormat === 'csv' ? t('pleaseWait') : t('exportCsv')}</span>
+                  </span>
+                  <span
+                    aria-hidden={exportedFeedback !== 'csv'}
+                    className={`col-start-1 row-start-1 inline-flex items-center justify-center gap-1.5 whitespace-nowrap text-emerald-400 ${
+                      exportedFeedback === 'csv' ? '' : 'invisible'
+                    }`}
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    <span>{t('exportedLabel')}</span>
+                  </span>
                 </button>
               </div>
             </div>

@@ -75,11 +75,23 @@ export interface LogStats {
   by_day: DayStat[];
 }
 
+export interface ImportRecordPreview {
+  message: string;
+  category: string;
+  tags: string[];
+  pinned: boolean;
+  created_at?: string;
+}
+
 export interface ImportResult {
   imported: number;
   skipped: number;
   failed: number;
   errors: string[];
+  total?: number;
+  categories?: string[];
+  tags?: string[];
+  previewRecords?: ImportRecordPreview[];
 }
 
 export interface UserSession {

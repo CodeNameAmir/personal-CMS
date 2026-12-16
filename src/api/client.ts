@@ -789,12 +789,21 @@ export async function importLogs(
   }
 
   const parsed = format === 'csv' ? parseImportCSV(raw) : parseImportJSON(raw);
+  const total = parsed.records.length + parsed.errors.length;
+  const uniqueCategories = Array.from(new Set(parsed.records.map((r) => r.category).filter(Boolean)));
+  const uniqueTags = Array.from(new Set(parsed.records.flatMap((r) => r.tags).filter(Boolean)));
+  const previewRecords = parsed.records.slice(0, 20);
+
   if (parsed.records.length === 0) {
     return {
       imported: 0,
       skipped: 0,
       failed: parsed.errors.length,
       errors: parsed.errors.slice(0, 20),
+      total,
+      categories: uniqueCategories,
+      tags: uniqueTags,
+      previewRecords,
     };
   }
   if (parsed.records.length > MAX_IMPORT_RECORDS) {
@@ -817,5 +826,9 @@ export async function importLogs(
     skipped: res.skipped || 0,
     failed: (res.failed || 0) + parsed.errors.length,
     errors: [...parsed.errors, ...(res.errors || [])].slice(0, 20),
+    total,
+    categories: uniqueCategories,
+    tags: uniqueTags,
+    previewRecords,
   };
 }

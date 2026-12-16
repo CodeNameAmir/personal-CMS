@@ -689,7 +689,18 @@ export default function App() {
   ): Promise<ImportResult> => {
     const res = await importLogs(format, input);
     await loadWorkspaceData();
-    pushToast(`${t('importedToastPrefix')} ${res.imported}`, 'ok');
+    if (res.imported > 0) {
+      pushToast(
+        res.imported === 1
+          ? t('importSingleSuccessTitle')
+          : `${res.imported} ${t('importSuccessTitle')}`,
+        'ok'
+      );
+    } else if (res.skipped > 0 && res.failed === 0) {
+      pushToast(t('importNoneAddedDuplicates'), 'info');
+    } else {
+      pushToast(t('importFailedTitle'), 'error');
+    }
     return res;
   };
 
@@ -1107,6 +1118,7 @@ export default function App() {
           categories={categories}
           tags={tags}
           hasActiveFilters={hasActiveFilters}
+          exportCount={totalLogsCount}
           onOpenNewCategory={() => setTaxonomyModal({ kind: 'category', item: null })}
           onEditCategory={(cat) => setTaxonomyModal({ kind: 'category', item: cat })}
           onDeleteCategory={(cat) => setPendingDelete({ kind: 'category', category: cat })}
@@ -1155,7 +1167,7 @@ export default function App() {
       )}
 
       {/* Toast stack */}
-      <div className="fixed bottom-4 end-4 z-50 flex flex-col gap-2 pointer-events-none">
+      <div className="fixed bottom-4 end-4 z-[70] flex flex-col gap-2 pointer-events-none">
         {toasts.map((item) => (
           <div
             key={item.id}
