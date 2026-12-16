@@ -32,7 +32,44 @@ try {
 }
 
 // Used ONLY when running on static hosting without the Express BFF (never persisted to localStorage)
-let inMemoryStaticToken: string | null = null;
+const STATIC_SESSION_STORAGE_KEY = 'logbook_static_session_token';
+
+function readStoredStaticToken(): string | null {
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      const val = window.sessionStorage.getItem(STATIC_SESSION_STORAGE_KEY);
+      return val && val.trim() ? val : null;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+let inMemoryStaticToken: string | null = readStoredStaticToken();
+
+function setStaticToken(token: string | null): void {
+  inMemoryStaticToken = token;
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      if (token) {
+        window.sessionStorage.setItem(STATIC_SESSION_STORAGE_KEY, token);
+      } else {
+        window.sessionStorage.removeItem(STATIC_SESSION_STORAGE_KEY);
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function getStaticToken(): string | null {
+  if (!inMemoryStaticToken) {
+    inMemoryStaticToken = readStoredStaticToken();
+  }
+  return inMemoryStaticToken;
+}
+
 let unauthorizedHandler: (() => void) | null = null;
 let passwordChangeRequiredHandler: (() => void) | null = null;
 
@@ -46,7 +83,7 @@ export function subscribeAuthEvents(onSignedOut: () => void): () => void {
   if (!authBroadcast) return () => {};
   const listener = (ev: MessageEvent) => {
     if (ev.data === 'logout') {
-      inMemoryStaticToken = null;
+      setStaticToken(null);
       onSignedOut();
     }
   };
@@ -169,7 +206,7 @@ function mapRpcError(
 
   if (msg.includes('UNAUTHORIZED:')) {
     const clean = msg.replace(/^.*UNAUTHORIZED:\s*/i, '').trim() || 'Session expired or invalid.';
-    inMemoryStaticToken = null;
+    setStaticToken(null);
     if (options.triggerUnauthorized && unauthorizedHandler) {
       unauthorizedHandler();
     }
@@ -269,11 +306,12 @@ async function callBff<T>(
 }
 
 function requireStaticToken(): string {
-  if (!inMemoryStaticToken) {
+  const token = getStaticToken();
+  if (!token) {
     if (unauthorizedHandler) unauthorizedHandler();
     throw new ApiError('Missing session token', 401, 'UNAUTHORIZED');
   }
-  return inMemoryStaticToken;
+  return token;
 }
 
 /* ---------------- Auth ---------------- */
@@ -299,7 +337,7 @@ export async function login(payload: {
     { p_username: payload.username, p_password: payload.password },
     { triggerUnauthorized: false }
   );
-  inMemoryStaticToken = res.token;
+  setStaticToken(res.token);
   return { user: normalizeUserSession(res.user) };
 }
 
@@ -322,16 +360,17 @@ export async function restoreSession(): Promise<UserSession | null> {
     }
   }
 
-  if (!inMemoryStaticToken) return null;
+  const staticToken = getStaticToken();
+  if (!staticToken) return null;
   try {
     const res = await callStaticRpc<UserSession>(
       'lb_me',
-      { p_token: inMemoryStaticToken },
+      { p_token: staticToken },
       { triggerUnauthorized: false }
     );
     return normalizeUserSession(res);
   } catch {
-    inMemoryStaticToken = null;
+    setStaticToken(null);
     return null;
   }
 }
@@ -349,8 +388,8 @@ export async function logout(): Promise<void> {
     return;
   }
 
-  const token = inMemoryStaticToken;
-  inMemoryStaticToken = null;
+  const token = getStaticToken();
+  setStaticToken(null);
   if (!token) return;
   try {
     await callStaticRpc<boolean>('lb_logout', { p_token: token }, { triggerUnauthorized: false });
@@ -381,7 +420,7 @@ export async function changePassword(
     p_new_password: newPassword,
   });
   if (res?.token) {
-    inMemoryStaticToken = res.token;
+    setStaticToken(res.token);
   }
   return {
     ok: true,

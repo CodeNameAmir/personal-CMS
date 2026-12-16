@@ -202,6 +202,47 @@ test('TRUST_PROXY defaults to false, ignores spoofed forwarded headers, and reje
   );
 });
 
+test('Configured HTTPS APP_URL sets Secure + SameSite=None + Partitioned cookies for matching Origin even without TRUST_PROXY', async () => {
+  const prevAppUrl = process.env.APP_URL;
+  process.env.APP_URL = 'https://preview.example.test';
+  try {
+    await withTestServer(
+      (fn, params) => {
+        if (fn === 'lb_login') {
+          return {
+            token: 'lbs_login_token_https_app_url',
+            user: { id: '11111111-1111-4111-8111-111111111111', username: params.p_username },
+          };
+        }
+        return null;
+      },
+      async (baseUrl) => {
+        const res = await fetch(`${baseUrl}/api/auth/login`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+            Origin: 'https://preview.example.test',
+          },
+          body: JSON.stringify({ username: 'alice', password: 'password-value-123' }),
+        });
+        assert.equal(res.status, 200);
+        const cookie = res.headers.get('set-cookie') || '';
+        assert.match(cookie, /lb_session=lbs_login_token_https_app_url/);
+        assert.match(cookie, /Secure/i);
+        assert.match(cookie, /SameSite=None/i);
+        assert.match(cookie, /Partitioned/i);
+      }
+    );
+  } finally {
+    if (prevAppUrl === undefined) {
+      delete process.env.APP_URL;
+    } else {
+      process.env.APP_URL = prevAppUrl;
+    }
+  }
+});
+
 test('CSRF protection blocks missing X-Requested-With or foreign Origin, while allowing webhook bearer API key', async () => {
   await withTestServer(
     (fn) => {

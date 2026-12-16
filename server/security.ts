@@ -182,8 +182,31 @@ function isProxyTrusted(req: Request): boolean {
   return true;
 }
 
+function isRequestMatchingConfiguredHttpsOrigin(req: Request): boolean {
+  const configuredOrigins = getAllowedOrigins();
+  if (configuredOrigins.size === 0) return false;
+
+  const originHeader =
+    typeof req.headers.origin === 'string'
+      ? req.headers.origin.trim().replace(/\/+$/, '').toLowerCase()
+      : '';
+  if (originHeader && originHeader.startsWith('https://') && configuredOrigins.has(originHeader)) {
+    return true;
+  }
+
+  const hostHeader = typeof req.headers.host === 'string' ? req.headers.host.trim().toLowerCase() : '';
+  if (hostHeader && HOST_HEADER_REGEX.test(hostHeader) && configuredOrigins.has(`https://${hostHeader}`)) {
+    return true;
+  }
+
+  return false;
+}
+
 export function isHttpsRequest(req: Request): boolean {
   if (req.secure) return true;
+  if (isRequestMatchingConfiguredHttpsOrigin(req)) {
+    return true;
+  }
   if (!isProxyTrusted(req)) {
     return false;
   }
