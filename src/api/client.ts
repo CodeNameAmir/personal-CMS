@@ -708,7 +708,34 @@ export async function bulkLogsAction(payload: {
   return { affected: affected ?? 0 };
 }
 
+function triggerFileDownload(content: string, mime: string, filename: string): void {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
 /* ---------------- Export & Import ---------------- */
+export function downloadSelectedLogs(
+  format: 'json' | 'csv',
+  selectedLogs: LogEntry[],
+  categories: Category[]
+): void {
+  if (selectedLogs.length === 0) return;
+  const content =
+    format === 'csv'
+      ? serializeLogsToCSV(selectedLogs)
+      : serializeLogsToJSON(selectedLogs, categories);
+  const mime = format === 'csv' ? 'text/csv;charset=utf-8' : 'application/json;charset=utf-8';
+  const filename = `logbook-selected-${new Date().toISOString().slice(0, 10)}.${format}`;
+  triggerFileDownload(content, mime, filename);
+}
+
 export async function downloadExportLogs(
   format: 'json' | 'csv',
   categories: Category[],
@@ -742,15 +769,7 @@ export async function downloadExportLogs(
 
   const content = format === 'csv' ? serializeLogsToCSV(logs) : serializeLogsToJSON(logs, categories);
   const mime = format === 'csv' ? 'text/csv;charset=utf-8' : 'application/json;charset=utf-8';
-  const blob = new Blob([content], { type: mime });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `logbook-${new Date().toISOString().slice(0, 10)}.${format}`;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  URL.revokeObjectURL(url);
+  triggerFileDownload(content, mime, `logbook-${new Date().toISOString().slice(0, 10)}.${format}`);
 }
 
 export async function importLogs(

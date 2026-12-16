@@ -5,6 +5,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Copy,
+  Download,
   FileText,
   MoreVertical,
   Pencil,
@@ -34,7 +35,9 @@ interface LogTableProps {
     type: 'pin' | 'unpin' | 'delete' | 'category' | 'add_tag';
     category_id?: string | null;
     tag?: string;
-  }) => Promise<void>;
+  }) => Promise<void> | void;
+  onExportSelected: (format: 'json' | 'csv') => void;
+  onCopySelected: () => void;
   onPageChange: (page: number) => void;
   onPageSizeChange: (size: number) => void;
   onViewDetail: (log: LogEntry) => void;
@@ -62,6 +65,8 @@ export const LogTable: React.FC<LogTableProps> = ({
   onToggleSelectAll,
   onClearSelection,
   onBulkAction,
+  onExportSelected,
+  onCopySelected,
   onPageChange,
   onPageSizeChange,
   onViewDetail,
@@ -187,6 +192,7 @@ export const LogTable: React.FC<LogTableProps> = ({
               className="px-2.5 py-1 text-xs rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-primary)]"
             >
               <option value="">{t('moveCategory')}</option>
+              <option value="__none__">{t('uncategorized')}</option>
               {categories.map((c) => (
                 <option key={c.id} value={c.id}>
                   {c.name}
@@ -218,6 +224,30 @@ export const LogTable: React.FC<LogTableProps> = ({
                 {t('apply')}
               </button>
             </form>
+            <button
+              type="button"
+              onClick={onCopySelected}
+              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] transition-colors whitespace-nowrap"
+            >
+              <Copy className="w-3 h-3" />
+              <span>{t('copySelected')}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onExportSelected('json')}
+              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] transition-colors whitespace-nowrap"
+            >
+              <Download className="w-3 h-3" />
+              <span>{t('exportJson')}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onExportSelected('csv')}
+              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] transition-colors whitespace-nowrap"
+            >
+              <Download className="w-3 h-3" />
+              <span>{t('exportCsv')}</span>
+            </button>
             <button
               type="button"
               onClick={() => onBulkAction({ type: 'delete' })}

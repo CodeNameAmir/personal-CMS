@@ -1,13 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronDown,
-  Download,
-  FileUp,
-  FolderPlus,
   LogOut,
   Menu,
   Pin,
   Plus,
+  RefreshCw,
   Search,
   Settings,
   X,
@@ -23,6 +21,7 @@ import {
   deleteLog,
   deleteTag,
   downloadExportLogs,
+  downloadSelectedLogs,
   fetchSupabaseSchema,
   fetchWorkspace,
   importLogs,
@@ -42,7 +41,7 @@ import { MandatoryPasswordChangeScreen } from './components/MandatoryPasswordCha
 import { LogTable } from './components/LogTable';
 import {
   AccountModal,
-  ImportModal,
+  ConfirmModal,
   LogDetailModal,
   LogEditorModal,
   TaxonomyModal,
@@ -81,6 +80,13 @@ interface ToastItem {
   message: string;
   kind: 'ok' | 'error' | 'info';
 }
+
+type PendingDeleteState =
+  | { kind: 'single_log'; log: LogEntry }
+  | { kind: 'bulk_logs'; ids: string[] }
+  | { kind: 'category'; category: Category }
+  | { kind: 'tag'; tag: Tag }
+  | null;
 
 export default function App() {
   const [theme, setTheme] = useState<ThemeId>(() => {
@@ -157,6 +163,7 @@ export default function App() {
   const [totalLogsCount, setTotalLogsCount] = useState<number>(0);
   const [stats, setStats] = useState<LogStats | null>(null);
   const [loadingLogs, setLoadingLogs] = useState(false);
+  const [refreshingLogs, setRefreshingLogs] = useState(false);
 
   const [filters, setFilters] = useState<LogFilters>(EMPTY_FILTERS);
   const [searchDraft, setSearchDraft] = useState('');
@@ -164,7 +171,6 @@ export default function App() {
   const [pageSize, setPageSize] = useState(20);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
 
-  const [dataMenuOpen, setDataMenuOpen] = useState(false);
   const [userMenuOpen, setUserMenuOpen] = useState(false);
 
   const [editingLog, setEditingLog] = useState<LogEntry | null | undefined>(undefined);
@@ -173,12 +179,14 @@ export default function App() {
     kind: 'category' | 'tag';
     item: Category | Tag | null;
   } | null>(null);
-  const [importModalFormat, setImportModalFormat] = useState<'json' | 'csv' | null>(null);
   const [accountModalOpen, setAccountModalOpen] = useState(false);
+  const [pendingDelete, setPendingDelete] = useState<PendingDeleteState>(null);
   const [supabaseSqlPrompt, setSupabaseSqlPrompt] = useState<string | null>(null);
 
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const lastWorkspaceFetchAtRef = useRef<number>(0);
+  const isFetchingWorkspaceRef = useRef<boolean>(false);
 
   const pushToast = useCallback((message: string, kind: 'ok' | 'error' | 'info' = 'info') => {
     const id = Date.now() + Math.floor(Math.random() * 1000);
@@ -200,9 +208,8 @@ export default function App() {
     setEditingLog(undefined);
     setDetailLog(null);
     setTaxonomyModal(null);
-    setImportModalFormat(null);
     setAccountModalOpen(false);
-    setDataMenuOpen(false);
+    setPendingDelete(null);
     setUserMenuOpen(false);
     setMobileSidebarOpen(false);
   }, []);
@@ -316,32 +323,71 @@ export default function App() {
     [pushToast]
   );
 
-  const loadWorkspaceData = useCallback(async () => {
-    if (!user || user.must_change_password) return;
-    setLoadingLogs(true);
-    try {
-      const snapshot = await fetchWorkspace({
-        ...filters,
-        page,
-        pageSize,
-      });
-      setCategories(snapshot.categories || []);
-      setTags(snapshot.tags || []);
-      setPagedLogs(snapshot.logs || []);
-      setTotalLogsCount(snapshot.total_count ?? (snapshot.logs ? snapshot.logs.length : 0));
-      setStats(snapshot.stats || null);
-    } catch (err) {
-      await handleApiError(err, 'Failed to load workspace data');
-    } finally {
-      setLoadingLogs(false);
-    }
-  }, [user, filters, page, pageSize, handleApiError]);
+  const loadWorkspaceData = useCallback(
+    async (options: { silent?: boolean } = {}) => {
+      if (!user || user.must_change_password) return;
+      isFetchingWorkspaceRef.current = true;
+      if (!options.silent) {
+        setLoadingLogs(true);
+      }
+      try {
+        const snapshot = await fetchWorkspace({
+          ...filters,
+          page,
+          pageSize,
+        });
+        lastWorkspaceFetchAtRef.current = Date.now();
+        setCategories(snapshot.categories || []);
+        setTags(snapshot.tags || []);
+        setPagedLogs(snapshot.logs || []);
+        setTotalLogsCount(snapshot.total_count ?? (snapshot.logs ? snapshot.logs.length : 0));
+        setStats(snapshot.stats || null);
+      } catch (err) {
+        await handleApiError(err, 'Failed to load workspace data');
+      } finally {
+        isFetchingWorkspaceRef.current = false;
+        if (!options.silent) {
+          setLoadingLogs(false);
+        }
+      }
+    },
+    [user, filters, page, pageSize, handleApiError]
+  );
 
   useEffect(() => {
     if (user && !user.must_change_password) {
       loadWorkspaceData();
     }
   }, [user, loadWorkspaceData]);
+
+  // Sync silently when the user returns to the browser tab or window (min 3s cooldown)
+  useEffect(() => {
+    if (!user || user.must_change_password) return;
+
+    const syncOnReturn = () => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      if (isFetchingWorkspaceRef.current) return;
+      if (Date.now() - lastWorkspaceFetchAtRef.current < 3000) return;
+      void loadWorkspaceData({ silent: true });
+    };
+
+    document.addEventListener('visibilitychange', syncOnReturn);
+    window.addEventListener('focus', syncOnReturn);
+    return () => {
+      document.removeEventListener('visibilitychange', syncOnReturn);
+      window.removeEventListener('focus', syncOnReturn);
+    };
+  }, [user, loadWorkspaceData]);
+
+  const handleManualRefresh = async () => {
+    if (refreshingLogs) return;
+    setRefreshingLogs(true);
+    try {
+      await loadWorkspaceData({ silent: true });
+    } finally {
+      setRefreshingLogs(false);
+    }
+  };
 
   // Clamp page if filtered total shrinks
   useEffect(() => {
@@ -472,15 +518,8 @@ export default function App() {
     }
   };
 
-  const handleDeleteLog = async (log: LogEntry) => {
-    try {
-      await deleteLog(log.id);
-      setSelectedIds((prev) => prev.filter((id) => id !== log.id));
-      await loadWorkspaceData();
-      pushToast(t('logDeleted'), 'ok');
-    } catch (err) {
-      await handleApiError(err, 'Failed to delete log');
-    }
+  const handleRequestDeleteLog = (log: LogEntry) => {
+    setPendingDelete({ kind: 'single_log', log });
   };
 
   const handleBulkAction = async (action: {
@@ -488,6 +527,11 @@ export default function App() {
     category_id?: string | null;
     tag?: string;
   }) => {
+    if (action.type === 'delete') {
+      if (selectedIds.length === 0) return;
+      setPendingDelete({ kind: 'bulk_logs', ids: [...selectedIds] });
+      return;
+    }
     try {
       const res = await bulkLogsAction({ ids: selectedIds, ...action });
       setSelectedIds([]);
@@ -498,6 +542,62 @@ export default function App() {
     }
   };
 
+  const handleConfirmDelete = async () => {
+    if (!pendingDelete) return;
+    if (pendingDelete.kind === 'single_log') {
+      const targetId = pendingDelete.log.id;
+      await deleteLog(targetId);
+      setSelectedIds((prev) => prev.filter((id) => id !== targetId));
+      if (detailLog?.id === targetId) {
+        setDetailLog(null);
+      }
+      setPendingDelete(null);
+      await loadWorkspaceData();
+      pushToast(t('logDeleted'), 'ok');
+      return;
+    }
+
+    if (pendingDelete.kind === 'bulk_logs') {
+      const res = await bulkLogsAction({ ids: pendingDelete.ids, type: 'delete' });
+      setSelectedIds([]);
+      setPendingDelete(null);
+      await loadWorkspaceData();
+      pushToast(`${t('bulkUpdatedPrefix')} ${res.affected}`, 'ok');
+      return;
+    }
+
+    if (pendingDelete.kind === 'category') {
+      const catId = pendingDelete.category.id;
+      await deleteCategory(catId);
+      if (filters.categoryId === catId) {
+        setFilters((prev) => ({ ...prev, categoryId: '' }));
+      }
+      if (taxonomyModal?.kind === 'category' && taxonomyModal.item?.id === catId) {
+        setTaxonomyModal(null);
+      }
+      setPendingDelete(null);
+      pushToast(t('categoryDeleted'), 'ok');
+      await loadWorkspaceData();
+      return;
+    }
+
+    const tagId = pendingDelete.tag.id;
+    const tagName = pendingDelete.tag.name;
+    await deleteTag(tagId);
+    if (filters.selectedTags.includes(tagName)) {
+      setFilters((prev) => ({
+        ...prev,
+        selectedTags: prev.selectedTags.filter((item) => item !== tagName),
+      }));
+    }
+    if (taxonomyModal?.kind === 'tag' && taxonomyModal.item?.id === tagId) {
+      setTaxonomyModal(null);
+    }
+    setPendingDelete(null);
+    pushToast(t('tagDeleted'), 'ok');
+    await loadWorkspaceData();
+  };
+
   const handleCopyText = async (text: string) => {
     try {
       await navigator.clipboard.writeText(text);
@@ -505,6 +605,19 @@ export default function App() {
     } catch {
       pushToast(t('unableCopy'), 'error');
     }
+  };
+
+  const handleExportSelected = (format: 'json' | 'csv') => {
+    const selectedLogs = pagedLogs.filter((l) => selectedIds.includes(l.id));
+    if (selectedLogs.length === 0) return;
+    downloadSelectedLogs(format, selectedLogs, categories);
+    pushToast(`${t('exportedLabel')} ${format.toUpperCase()} (${selectedLogs.length})`, 'ok');
+  };
+
+  const handleCopySelected = async () => {
+    const selectedLogs = pagedLogs.filter((l) => selectedIds.includes(l.id));
+    if (selectedLogs.length === 0) return;
+    await handleCopyText(selectedLogs.map((l) => l.message).join('\n\n'));
   };
 
   const handleSaveTaxonomy = async (name: string, color: string, id?: string) => {
@@ -532,25 +645,15 @@ export default function App() {
     }
   };
 
-  const handleDeleteTaxonomy = async (id: string) => {
+  const handleRequestDeleteTaxonomy = (id: string) => {
     if (!taxonomyModal) return;
     if (taxonomyModal.kind === 'category') {
-      await deleteCategory(id);
-      if (filters.categoryId === id) {
-        setFilters((prev) => ({ ...prev, categoryId: '' }));
-      }
+      const cat = categories.find((item) => item.id === id);
+      if (cat) setPendingDelete({ kind: 'category', category: cat });
     } else {
-      const targetTag = tags.find((item) => item.id === id);
-      await deleteTag(id);
-      if (targetTag && filters.selectedTags.includes(targetTag.name)) {
-        setFilters((prev) => ({
-          ...prev,
-          selectedTags: prev.selectedTags.filter((item) => item !== targetTag.name),
-        }));
-      }
+      const tg = tags.find((item) => item.id === id);
+      if (tg) setPendingDelete({ kind: 'tag', tag: tg });
     }
-    pushToast(taxonomyModal.kind === 'category' ? t('categoryDeleted') : t('tagDeleted'), 'ok');
-    await loadWorkspaceData();
   };
 
   const handleImport = async (
@@ -564,7 +667,6 @@ export default function App() {
   };
 
   const handleExport = async (format: 'json' | 'csv') => {
-    setDataMenuOpen(false);
     try {
       await downloadExportLogs(format, categories, filters);
       pushToast(`${t('exportedLabel')} ${format.toUpperCase()}`, 'ok');
@@ -683,90 +785,11 @@ export default function App() {
               <span className="hidden sm:inline">{t('addLog')}</span>
             </button>
 
-            <button
-              type="button"
-              onClick={() => setTaxonomyModal({ kind: 'category', item: null })}
-              className="hidden sm:inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors whitespace-nowrap shrink-0"
-            >
-              <FolderPlus className="w-3.5 h-3.5" />
-              <span>{t('categoryBtn')}</span>
-            </button>
-
-            {/* Import / Export menu */}
-            <div className="relative">
-              <button
-                type="button"
-                onClick={() => {
-                  setUserMenuOpen(false);
-                  setDataMenuOpen((v) => !v);
-                }}
-                aria-expanded={dataMenuOpen}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors whitespace-nowrap shrink-0"
-              >
-                <span>{t('dataBtn')}</span>
-                <ChevronDown className="w-3.5 h-3.5 text-[var(--text-muted)]" />
-              </button>
-
-              {dataMenuOpen && (
-                <>
-                  <div
-                    className="fixed inset-0 z-20"
-                    onClick={() => setDataMenuOpen(false)}
-                    aria-hidden="true"
-                  />
-                  <div className="absolute end-0 mt-1.5 z-30 w-44 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] py-1 shadow-lg">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setDataMenuOpen(false);
-                        setImportModalFormat('json');
-                      }}
-                      className="w-full flex items-center gap-2 px-3 py-2 text-xs text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-                    >
-                      <FileUp className="w-3.5 h-3.5" />
-                      <span>{t('importJson')}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setDataMenuOpen(false);
-                        setImportModalFormat('csv');
-                      }}
-                      className="w-full flex items-center gap-2 px-3 py-2 text-xs text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-                    >
-                      <FileUp className="w-3.5 h-3.5" />
-                      <span>{t('importCsv')}</span>
-                    </button>
-                    <div className="my-1 border-t border-[var(--border-hairline)]" />
-                    <button
-                      type="button"
-                      onClick={() => handleExport('json')}
-                      className="w-full flex items-center gap-2 px-3 py-2 text-xs text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                      <span>{t('exportJson')}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleExport('csv')}
-                      className="w-full flex items-center gap-2 px-3 py-2 text-xs text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                      <span>{t('exportCsv')}</span>
-                    </button>
-                  </div>
-                </>
-              )}
-            </div>
-
             {/* User account menu */}
             <div className="relative">
               <button
                 type="button"
-                onClick={() => {
-                  setDataMenuOpen(false);
-                  setUserMenuOpen((v) => !v);
-                }}
+                onClick={() => setUserMenuOpen((v) => !v)}
                 aria-expanded={userMenuOpen}
                 className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors whitespace-nowrap shrink-0"
               >
@@ -781,7 +804,7 @@ export default function App() {
                     onClick={() => setUserMenuOpen(false)}
                     aria-hidden="true"
                   />
-                  <div className="absolute end-0 mt-1.5 z-30 w-48 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] py-1 shadow-lg">
+                  <div className="absolute end-0 mt-1.5 z-30 w-44 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] py-1 shadow-lg">
                     <button
                       type="button"
                       onClick={() => {
@@ -791,7 +814,7 @@ export default function App() {
                       className="w-full flex items-center gap-2 px-3 py-2 text-xs text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
                     >
                       <Settings className="w-3.5 h-3.5" />
-                      <span>{t('settingsAndApi')}</span>
+                      <span>{t('settings')}</span>
                     </button>
                     <div className="my-1 border-t border-[var(--border-hairline)]" />
                     <button
@@ -885,6 +908,18 @@ export default function App() {
                     <span>{t('pinned')}</span>
                   </button>
 
+                  <button
+                    type="button"
+                    onClick={handleManualRefresh}
+                    disabled={refreshingLogs}
+                    aria-label={t('refreshLogs')}
+                    title={t('refreshLogs')}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50 transition-colors whitespace-nowrap"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${refreshingLogs ? 'animate-spin' : ''}`} />
+                    <span className="hidden sm:inline">{t('refreshLogs')}</span>
+                  </button>
+
                   {hasActiveFilters && (
                     <button
                       type="button"
@@ -954,6 +989,8 @@ export default function App() {
                 }}
                 onClearSelection={() => setSelectedIds([])}
                 onBulkAction={handleBulkAction}
+                onExportSelected={handleExportSelected}
+                onCopySelected={handleCopySelected}
                 onPageChange={setPage}
                 onPageSizeChange={(size) => {
                   setPageSize(size);
@@ -963,7 +1000,7 @@ export default function App() {
                 onEditLog={setEditingLog}
                 onTogglePin={handleTogglePin}
                 onCopyMessage={handleCopyText}
-                onDeleteLog={handleDeleteLog}
+                onDeleteLog={handleRequestDeleteLog}
                 onFilterCategory={(catId) =>
                   handleFilterChange({
                     categoryId: filters.categoryId === catId ? '' : catId,
@@ -1009,35 +1046,16 @@ export default function App() {
         <LogDetailModal
           lang={lang}
           log={detailLog}
+          closeOnEscape={!pendingDelete}
           onClose={() => setDetailLog(null)}
           onEdit={(l) => setEditingLog(l)}
           onTogglePin={async (l) => {
             await handleTogglePin(l);
             setDetailLog((prev) => (prev ? { ...prev, pinned: !prev.pinned } : null));
           }}
-          onDelete={handleDeleteLog}
+          onDelete={handleRequestDeleteLog}
           onCopy={handleCopyText}
           onFilterTag={handleToggleTagFilter}
-        />
-      )}
-
-      {taxonomyModal && (
-        <TaxonomyModal
-          lang={lang}
-          kind={taxonomyModal.kind}
-          item={taxonomyModal.item}
-          onClose={() => setTaxonomyModal(null)}
-          onSave={handleSaveTaxonomy}
-          onDelete={handleDeleteTaxonomy}
-        />
-      )}
-
-      {importModalFormat && (
-        <ImportModal
-          lang={lang}
-          initialFormat={importModalFormat}
-          onClose={() => setImportModalFormat(null)}
-          onImport={handleImport}
         />
       )}
 
@@ -1051,10 +1069,53 @@ export default function App() {
           onChangePassword={async (cur, next) => {
             await changePassword(cur, next);
           }}
+          categories={categories}
+          tags={tags}
+          hasActiveFilters={hasActiveFilters}
+          onOpenNewCategory={() => setTaxonomyModal({ kind: 'category', item: null })}
+          onEditCategory={(cat) => setTaxonomyModal({ kind: 'category', item: cat })}
+          onDeleteCategory={(cat) => setPendingDelete({ kind: 'category', category: cat })}
+          onOpenNewTag={() => setTaxonomyModal({ kind: 'tag', item: null })}
+          onEditTag={(tg) => setTaxonomyModal({ kind: 'tag', item: tg })}
+          onDeleteTag={(tg) => setPendingDelete({ kind: 'tag', tag: tg })}
+          onImport={handleImport}
+          onExport={handleExport}
           onWebhookSent={loadWorkspaceData}
           onNotify={pushToast}
           supabaseSql={supabaseSqlPrompt || undefined}
+          closeOnEscape={!pendingDelete && !taxonomyModal}
           onClose={() => setAccountModalOpen(false)}
+        />
+      )}
+
+      {taxonomyModal && (
+        <TaxonomyModal
+          lang={lang}
+          kind={taxonomyModal.kind}
+          item={taxonomyModal.item}
+          closeOnEscape={!pendingDelete}
+          onClose={() => setTaxonomyModal(null)}
+          onSave={handleSaveTaxonomy}
+          onDelete={handleRequestDeleteTaxonomy}
+        />
+      )}
+
+      {pendingDelete && (
+        <ConfirmModal
+          lang={lang}
+          title={t('confirmDeleteTitle')}
+          message={
+            pendingDelete.kind === 'single_log'
+              ? t('confirmDeleteSingleLog')
+              : pendingDelete.kind === 'bulk_logs'
+                ? `${t('confirmDeleteBulkLogsPrefix')} ${pendingDelete.ids.length} ${t('confirmDeleteBulkLogsSuffix')}`
+                : pendingDelete.kind === 'category'
+                  ? `${t('confirmDeleteCategory')} (${pendingDelete.category.name})`
+                  : `${t('confirmDeleteTag')} (#${pendingDelete.tag.name})`
+          }
+          preview={pendingDelete.kind === 'single_log' ? pendingDelete.log.message : undefined}
+          onCancel={() => setPendingDelete(null)}
+          onConfirm={handleConfirmDelete}
         />
       )}
 

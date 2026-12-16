@@ -1,13 +1,17 @@
 import React, { useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   Check,
   Copy,
+  Download,
   FileUp,
+  Folder,
   Hash,
   KeyRound,
   Pencil,
   Pin,
   PinOff,
+  Plus,
   Send,
   Trash2,
   Webhook,
@@ -51,6 +55,8 @@ interface ModalShellProps {
   closeLabel: string;
   onClose: () => void;
   maxWidth?: string;
+  zIndexClass?: string;
+  closeOnEscape?: boolean;
   children: React.ReactNode;
   footer?: React.ReactNode;
 }
@@ -60,20 +66,23 @@ const ModalShell: React.FC<ModalShellProps> = ({
   closeLabel,
   onClose,
   maxWidth = 'max-w-lg',
+  zIndexClass = 'z-50',
+  closeOnEscape = true,
   children,
   footer,
 }) => {
   useEffect(() => {
+    if (!closeOnEscape) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
+  }, [closeOnEscape, onClose]);
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
+      className={`fixed inset-0 ${zIndexClass} flex items-center justify-center bg-black/70 p-4`}
       role="dialog"
       aria-modal="true"
       aria-label={title}
@@ -101,6 +110,95 @@ const ModalShell: React.FC<ModalShellProps> = ({
         )}
       </div>
     </div>
+  );
+};
+
+/* ---------------- Confirmation Modal ---------------- */
+interface ConfirmModalProps {
+  lang: Language;
+  title?: string;
+  message: string;
+  preview?: string;
+  confirmLabel?: string;
+  onCancel: () => void;
+  onConfirm: () => Promise<void> | void;
+}
+
+export const ConfirmModal: React.FC<ConfirmModalProps> = ({
+  lang,
+  title,
+  message,
+  preview,
+  confirmLabel,
+  onCancel,
+  onConfirm,
+}) => {
+  const t = getTranslator(lang);
+  const [confirming, setConfirming] = useState(false);
+  const [error, setError] = useState('');
+
+  const handleConfirm = async () => {
+    setError('');
+    setConfirming(true);
+    try {
+      await onConfirm();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Action failed');
+      setConfirming(false);
+    }
+  };
+
+  return (
+    <ModalShell
+      title={title || t('confirmDeleteTitle')}
+      closeLabel={t('closeModal')}
+      onClose={confirming ? () => {} : onCancel}
+      maxWidth="max-w-md"
+      zIndexClass="z-[60]"
+      closeOnEscape={!confirming}
+      footer={
+        <>
+          <button
+            type="button"
+            disabled={confirming}
+            onClick={onCancel}
+            className="px-4 py-1.5 text-xs font-medium rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+          >
+            {t('cancel')}
+          </button>
+          <button
+            type="button"
+            disabled={confirming}
+            onClick={handleConfirm}
+            className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-medium rounded-lg bg-red-600 text-white hover:bg-red-500 disabled:opacity-50 transition-colors"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+            <span>{confirming ? t('deleting') : confirmLabel || t('delete')}</span>
+          </button>
+        </>
+      }
+    >
+      <div className="space-y-3.5">
+        <div className="flex items-start gap-3">
+          <div className="w-9 h-9 rounded-lg bg-red-500/10 border border-red-500/25 text-red-400 flex items-center justify-center shrink-0">
+            <AlertTriangle className="w-4 h-4" />
+          </div>
+          <p className="text-sm text-[var(--text-primary)] leading-relaxed pt-1">{message}</p>
+        </div>
+
+        {preview && (
+          <div className="p-3 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs text-[var(--text-secondary)] font-mono line-clamp-3 break-words">
+            {preview}
+          </div>
+        )}
+
+        {error && (
+          <div className="px-3 py-2 rounded-lg text-xs bg-red-500/10 border border-red-500/30 text-red-400">
+            {error}
+          </div>
+        )}
+      </div>
+    </ModalShell>
   );
 };
 
@@ -353,6 +451,7 @@ export const LogEditorModal: React.FC<LogEditorModalProps> = ({
 interface LogDetailModalProps {
   lang: Language;
   log: LogEntry;
+  closeOnEscape?: boolean;
   onClose: () => void;
   onEdit: (log: LogEntry) => void;
   onTogglePin: (log: LogEntry) => void;
@@ -364,6 +463,7 @@ interface LogDetailModalProps {
 export const LogDetailModal: React.FC<LogDetailModalProps> = ({
   lang,
   log,
+  closeOnEscape = true,
   onClose,
   onEdit,
   onTogglePin,
@@ -379,14 +479,12 @@ export const LogDetailModal: React.FC<LogDetailModalProps> = ({
       closeLabel={t('closeModal')}
       onClose={onClose}
       maxWidth="max-w-2xl"
+      closeOnEscape={closeOnEscape}
       footer={
         <div className="w-full flex flex-wrap items-center justify-between gap-2">
           <button
             type="button"
-            onClick={() => {
-              onClose();
-              onDelete(log);
-            }}
+            onClick={() => onDelete(log)}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-red-500/30 text-red-400 hover:bg-red-500/10 transition-colors"
           >
             <Trash2 className="w-3.5 h-3.5" />
@@ -485,15 +583,17 @@ interface TaxonomyModalProps {
   lang: Language;
   kind: 'category' | 'tag';
   item: Category | Tag | null;
+  closeOnEscape?: boolean;
   onClose: () => void;
   onSave: (name: string, color: string, id?: string) => Promise<void>;
-  onDelete?: (id: string) => Promise<void>;
+  onDelete?: (id: string) => Promise<void> | void;
 }
 
 export const TaxonomyModal: React.FC<TaxonomyModalProps> = ({
   lang,
   kind,
   item,
+  closeOnEscape = true,
   onClose,
   onSave,
   onDelete,
@@ -527,16 +627,9 @@ export const TaxonomyModal: React.FC<TaxonomyModalProps> = ({
     }
   };
 
-  const handleDelete = async () => {
+  const handleDelete = () => {
     if (!item || !onDelete) return;
-    setSaving(true);
-    try {
-      await onDelete(item.id);
-      onClose();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Delete failed');
-      setSaving(false);
-    }
+    onDelete(item.id);
   };
 
   const modalTitle =
@@ -554,6 +647,8 @@ export const TaxonomyModal: React.FC<TaxonomyModalProps> = ({
       closeLabel={t('closeModal')}
       onClose={onClose}
       maxWidth="max-w-md"
+      zIndexClass="z-[55]"
+      closeOnEscape={closeOnEscape}
       footer={
         <div className="w-full flex items-center justify-between">
           <div>
@@ -660,19 +755,19 @@ export const TaxonomyModal: React.FC<TaxonomyModalProps> = ({
   );
 };
 
-/* ---------------- Import Modal ---------------- */
-interface ImportModalProps {
+/* ---------------- Reusable Import Panel & Modal ---------------- */
+interface ImportPanelProps {
   lang: Language;
-  initialFormat: 'json' | 'csv';
-  onClose: () => void;
+  initialFormat?: 'json' | 'csv';
   onImport: (format: 'json' | 'csv', input: { file?: File; content?: string }) => Promise<ImportResult>;
+  renderAction?: (triggerUpload: () => void, importing: boolean) => React.ReactNode;
 }
 
-export const ImportModal: React.FC<ImportModalProps> = ({
+const ImportPanel: React.FC<ImportPanelProps> = ({
   lang,
-  initialFormat,
-  onClose,
+  initialFormat = 'json',
   onImport,
+  renderAction,
 }) => {
   const t = getTranslator(lang);
   const [format, setFormat] = useState<'json' | 'csv'>(initialFormat);
@@ -701,116 +796,156 @@ export const ImportModal: React.FC<ImportModalProps> = ({
   };
 
   return (
+    <div className="space-y-4">
+      <div>
+        <label htmlFor="import-format" className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5">
+          {t('formatLabel')}
+        </label>
+        <select
+          id="import-format"
+          value={format}
+          onChange={(e) => setFormat(e.target.value as 'json' | 'csv')}
+          className="w-full px-3 py-2 text-sm rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-[var(--text-primary)]"
+        >
+          <option value="json">JSON</option>
+          <option value="csv">CSV</option>
+        </select>
+      </div>
+
+      <div>
+        <label htmlFor="import-file" className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5">
+          {t('selectFileLabel')}
+        </label>
+        <input
+          id="import-file"
+          type="file"
+          accept=".json,.csv,text/csv,application/json"
+          onChange={(e) => setFile(e.target.files?.[0] || null)}
+          className="w-full text-xs text-[var(--text-secondary)] file:me-3 file:py-1.5 file:px-3 file:rounded-md file:border file:border-[var(--border-hairline)] file:bg-[var(--bg-elevated)] file:text-xs file:font-medium file:text-[var(--text-primary)]"
+        />
+      </div>
+
+      <div>
+        <label htmlFor="import-paste" className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5">
+          {t('orPasteRaw')} {format.toUpperCase()}
+        </label>
+        <textarea
+          id="import-paste"
+          dir="ltr"
+          rows={4}
+          value={pasted}
+          onChange={(e) => setPasted(e.target.value)}
+          placeholder={
+            format === 'json'
+              ? '[{"message": "Deployed v2", "category": "Deployment", "tags": ["prod"], "pinned": true}]'
+              : 'category,tags,pinned,message\nDeployment,prod;nginx,true,"Reloaded config"'
+          }
+          className="w-full px-3 py-2 text-xs font-mono rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-[var(--text-primary)]"
+        />
+      </div>
+
+      {error && (
+        <div className="px-3 py-2 rounded-lg text-xs bg-red-500/10 border border-red-500/30 text-red-400">
+          {error}
+        </div>
+      )}
+
+      {result && (
+        <div className="p-3.5 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)] space-y-2 text-xs">
+          <div className="flex justify-between">
+            <span className="text-[var(--text-secondary)]">{t('importedLabel')}</span>
+            <span className="font-mono tabular-nums text-emerald-400 font-semibold">
+              {result.imported}
+            </span>
+          </div>
+          <div className="flex justify-between">
+            <span className="text-[var(--text-secondary)]">{t('skippedLabel')}</span>
+            <span className="font-mono tabular-nums text-amber-400 font-semibold">
+              {result.skipped}
+            </span>
+          </div>
+          <div className="flex justify-between">
+            <span className="text-[var(--text-secondary)]">{t('failedLabel')}</span>
+            <span className="font-mono tabular-nums text-red-400 font-semibold">
+              {result.failed}
+            </span>
+          </div>
+          {result.errors.length > 0 && (
+            <div className="pt-2 border-t border-[var(--border-hairline)] text-[11px] text-[var(--text-muted)] max-h-24 overflow-y-auto space-y-1">
+              {result.errors.map((err, i) => (
+                <div key={i}>{err}</div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {renderAction ? (
+        renderAction(handleUpload, importing)
+      ) : (
+        <div className="flex justify-end">
+          <button
+            type="button"
+            disabled={importing}
+            onClick={handleUpload}
+            className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
+          >
+            <FileUp className="w-3.5 h-3.5" />
+            <span>{importing ? t('importing') : t('importData')}</span>
+          </button>
+        </div>
+      )}
+    </div>
+  );
+};
+
+interface ImportModalProps {
+  lang: Language;
+  initialFormat: 'json' | 'csv';
+  onClose: () => void;
+  onImport: (format: 'json' | 'csv', input: { file?: File; content?: string }) => Promise<ImportResult>;
+}
+
+export const ImportModal: React.FC<ImportModalProps> = ({
+  lang,
+  initialFormat,
+  onClose,
+  onImport,
+}) => {
+  const t = getTranslator(lang);
+
+  return (
     <ModalShell
       title={t('importLogs')}
       closeLabel={t('closeModal')}
       onClose={onClose}
       maxWidth="max-w-lg"
-      footer={
-        <>
-          <button
-            type="button"
-            onClick={onClose}
-            className="px-4 py-1.5 text-xs font-medium rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-hover)]"
-          >
-            {t('close')}
-          </button>
-          <button
-            type="button"
-            disabled={importing}
-            onClick={handleUpload}
-            className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-medium rounded-lg bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
-          >
-            <FileUp className="w-3.5 h-3.5" />
-            <span>{importing ? t('importing') : t('importData')}</span>
-          </button>
-        </>
-      }
     >
-      <div className="space-y-4">
-        <div>
-          <label htmlFor="import-format" className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5">
-            {t('formatLabel')}
-          </label>
-          <select
-            id="import-format"
-            value={format}
-            onChange={(e) => setFormat(e.target.value as 'json' | 'csv')}
-            className="w-full px-3 py-2 text-sm rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-[var(--text-primary)]"
-          >
-            <option value="json">JSON</option>
-            <option value="csv">CSV</option>
-          </select>
-        </div>
-
-        <div>
-          <label htmlFor="import-file" className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5">
-            {t('selectFileLabel')}
-          </label>
-          <input
-            id="import-file"
-            type="file"
-            accept=".json,.csv,text/csv,application/json"
-            onChange={(e) => setFile(e.target.files?.[0] || null)}
-            className="w-full text-xs text-[var(--text-secondary)] file:me-3 file:py-1.5 file:px-3 file:rounded-md file:border file:border-[var(--border-hairline)] file:bg-[var(--bg-elevated)] file:text-xs file:font-medium file:text-[var(--text-primary)]"
-          />
-        </div>
-
-        <div>
-          <label htmlFor="import-paste" className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5">
-            {t('orPasteRaw')} {format.toUpperCase()}
-          </label>
-          <textarea
-            id="import-paste"
-            dir="ltr"
-            rows={4}
-            value={pasted}
-            onChange={(e) => setPasted(e.target.value)}
-            placeholder={
-              format === 'json'
-                ? '[{"message": "Deployed v2", "category": "Deployment", "tags": ["prod"], "pinned": true}]'
-                : 'category,tags,pinned,message\nDeployment,prod;nginx,true,"Reloaded config"'
-            }
-            className="w-full px-3 py-2 text-xs font-mono rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-[var(--text-primary)]"
-          />
-        </div>
-
-        {error && (
-          <div className="px-3 py-2 rounded-lg text-xs bg-red-500/10 border border-red-500/30 text-red-400">
-            {error}
+      <ImportPanel
+        lang={lang}
+        initialFormat={initialFormat}
+        onImport={onImport}
+        renderAction={(triggerUpload, importing) => (
+          <div className="pt-2 flex items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-4 py-1.5 text-xs font-medium rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-hover)]"
+            >
+              {t('close')}
+            </button>
+            <button
+              type="button"
+              disabled={importing}
+              onClick={triggerUpload}
+              className="inline-flex items-center gap-1.5 px-4 py-1.5 text-xs font-medium rounded-lg bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] disabled:opacity-50"
+            >
+              <FileUp className="w-3.5 h-3.5" />
+              <span>{importing ? t('importing') : t('importData')}</span>
+            </button>
           </div>
         )}
-
-        {result && (
-          <div className="p-3.5 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)] space-y-2 text-xs">
-            <div className="flex justify-between">
-              <span className="text-[var(--text-secondary)]">{t('importedLabel')}</span>
-              <span className="font-mono tabular-nums text-emerald-400 font-semibold">
-                {result.imported}
-              </span>
-            </div>
-            <div className="flex justify-between">
-              <span className="text-[var(--text-secondary)]">{t('skippedLabel')}</span>
-              <span className="font-mono tabular-nums text-amber-400 font-semibold">
-                {result.skipped}
-              </span>
-            </div>
-            <div className="flex justify-between">
-              <span className="text-[var(--text-secondary)]">{t('failedLabel')}</span>
-              <span className="font-mono tabular-nums text-red-400 font-semibold">
-                {result.failed}
-              </span>
-            </div>
-            {result.errors.length > 0 && (
-              <div className="pt-2 border-t border-[var(--border-hairline)] text-[11px] text-[var(--text-muted)] max-h-24 overflow-y-auto space-y-1">
-                {result.errors.map((err, i) => (
-                  <div key={i}>{err}</div>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
-      </div>
+      />
     </ModalShell>
   );
 };
@@ -823,9 +958,21 @@ interface AccountModalProps {
   theme: ThemeId;
   onChangeTheme: (theme: ThemeId) => void;
   onChangePassword: (currentPass: string, newPass: string) => Promise<void>;
+  categories: Category[];
+  tags: Tag[];
+  hasActiveFilters: boolean;
+  onOpenNewCategory: () => void;
+  onEditCategory: (cat: Category) => void;
+  onDeleteCategory: (cat: Category) => void;
+  onOpenNewTag: () => void;
+  onEditTag: (tag: Tag) => void;
+  onDeleteTag: (tag: Tag) => void;
+  onImport: (format: 'json' | 'csv', input: { file?: File; content?: string }) => Promise<ImportResult>;
+  onExport: (format: 'json' | 'csv') => Promise<void>;
   onWebhookSent: () => Promise<void> | void;
   onNotify: (message: string, kind?: 'ok' | 'error' | 'info') => void;
   supabaseSql?: string;
+  closeOnEscape?: boolean;
   onClose: () => void;
 }
 
@@ -836,13 +983,26 @@ export const AccountModal: React.FC<AccountModalProps> = ({
   theme,
   onChangeTheme,
   onChangePassword,
+  categories,
+  tags,
+  hasActiveFilters,
+  onOpenNewCategory,
+  onEditCategory,
+  onDeleteCategory,
+  onOpenNewTag,
+  onEditTag,
+  onDeleteTag,
+  onImport,
+  onExport,
   onWebhookSent,
   onNotify,
   supabaseSql,
+  closeOnEscape = true,
   onClose,
 }) => {
   const t = getTranslator(lang);
-  const [activeTab, setActiveTab] = useState<'general' | 'webhooks'>('general');
+  const [activeTab, setActiveTab] = useState<'general' | 'taxonomy' | 'data' | 'webhooks'>('general');
+  const [exportingFormat, setExportingFormat] = useState<'json' | 'csv' | null>(null);
 
   // Password form state
   const [currentPass, setCurrentPass] = useState('');
@@ -988,20 +1148,30 @@ export const AccountModal: React.FC<AccountModalProps> = ({
     }
   };
 
+  const handleExportClick = async (format: 'json' | 'csv') => {
+    setExportingFormat(format);
+    try {
+      await onExport(format);
+    } finally {
+      setExportingFormat(null);
+    }
+  };
+
   return (
     <ModalShell
       title={t('settingsTitle')}
       closeLabel={t('closeModal')}
       onClose={onClose}
-      maxWidth="max-w-xl"
+      maxWidth="max-w-2xl"
+      closeOnEscape={closeOnEscape}
     >
       <div className="space-y-5">
         {/* Settings tabs */}
-        <div className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)]">
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-1 p-1 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)]">
           <button
             type="button"
             onClick={() => setActiveTab('general')}
-            className={`py-2 px-3 rounded-md text-xs font-medium transition-colors ${
+            className={`py-2 px-3 rounded-md text-xs font-medium transition-colors truncate ${
               activeTab === 'general'
                 ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)] border border-[var(--border-strong)]'
                 : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] border border-transparent'
@@ -1011,19 +1181,43 @@ export const AccountModal: React.FC<AccountModalProps> = ({
           </button>
           <button
             type="button"
+            onClick={() => setActiveTab('taxonomy')}
+            className={`inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-md text-xs font-medium transition-colors truncate ${
+              activeTab === 'taxonomy'
+                ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)] border border-[var(--border-strong)]'
+                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] border border-transparent'
+            }`}
+          >
+            <Folder className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">{t('tabTaxonomy')}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('data')}
+            className={`inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-md text-xs font-medium transition-colors truncate ${
+              activeTab === 'data'
+                ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)] border border-[var(--border-strong)]'
+                : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] border border-transparent'
+            }`}
+          >
+            <Download className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">{t('tabImportExport')}</span>
+          </button>
+          <button
+            type="button"
             onClick={() => setActiveTab('webhooks')}
-            className={`inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-md text-xs font-medium transition-colors ${
+            className={`inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-md text-xs font-medium transition-colors truncate ${
               activeTab === 'webhooks'
                 ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)] border border-[var(--border-strong)]'
                 : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] border border-transparent'
             }`}
           >
-            <Webhook className="w-3.5 h-3.5" />
-            <span>{t('tabWebhooks')}</span>
+            <Webhook className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">{t('tabWebhooks')}</span>
           </button>
         </div>
 
-        {activeTab === 'general' ? (
+        {activeTab === 'general' && (
           <div className="space-y-6">
             <div className="flex items-center justify-between p-3.5 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs">
               <div>
@@ -1189,7 +1383,186 @@ export const AccountModal: React.FC<AccountModalProps> = ({
               </div>
             )}
           </div>
-        ) : (
+        )}
+
+        {activeTab === 'taxonomy' && (
+          <div className="space-y-6">
+            {/* Categories Management */}
+            <div className="space-y-3">
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-xs font-semibold text-[var(--text-primary)]">
+                    {t('categories')}{' '}
+                    <span className="font-mono text-[var(--text-muted)] font-normal">
+                      ({categories.length})
+                    </span>
+                  </h3>
+                  <p className="mt-0.5 text-xs text-[var(--text-secondary)]">{t('manageCategoriesDesc')}</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={onOpenNewCategory}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] whitespace-nowrap shrink-0"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>{t('addCategory')}</span>
+                </button>
+              </div>
+
+              {categories.length === 0 ? (
+                <div className="p-3.5 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs text-[var(--text-muted)]">
+                  {t('noCategoriesYet')}
+                </div>
+              ) : (
+                <div className="divide-y divide-[var(--border-hairline)] rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] overflow-hidden">
+                  {categories.map((cat) => (
+                    <div key={cat.id} className="px-3.5 py-2.5 flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span
+                          className="w-2.5 h-2.5 rounded-full shrink-0"
+                          style={{ backgroundColor: safeHexColor(cat.color) }}
+                        />
+                        <span className="text-xs font-medium text-[var(--text-primary)] truncate">
+                          {cat.name}
+                        </span>
+                        <span className="text-[11px] font-mono tabular-nums text-[var(--text-muted)]">
+                          {cat.log_count ?? 0} {t('logsWord')}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => onEditCategory(cat)}
+                          aria-label={`${t('edit')}: ${cat.name}`}
+                          className="p-1.5 rounded text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onDeleteCategory(cat)}
+                          aria-label={`${t('delete')}: ${cat.name}`}
+                          className="p-1.5 rounded text-red-400 hover:bg-red-500/10"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Tags Management */}
+            <div className="pt-4 border-t border-[var(--border-hairline)] space-y-3">
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-xs font-semibold text-[var(--text-primary)]">
+                    {t('tags')}{' '}
+                    <span className="font-mono text-[var(--text-muted)] font-normal">
+                      ({tags.length})
+                    </span>
+                  </h3>
+                  <p className="mt-0.5 text-xs text-[var(--text-secondary)]">{t('manageTagsDesc')}</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={onOpenNewTag}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] whitespace-nowrap shrink-0"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>{t('addTag')}</span>
+                </button>
+              </div>
+
+              {tags.length === 0 ? (
+                <div className="p-3.5 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs text-[var(--text-muted)]">
+                  {t('noTagsYet')}
+                </div>
+              ) : (
+                <div className="divide-y divide-[var(--border-hairline)] rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] overflow-hidden">
+                  {tags.map((tg) => (
+                    <div key={tg.id} className="px-3.5 py-2.5 flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span dir="ltr" className="text-xs font-mono text-[var(--text-primary)] truncate">
+                          <span style={{ color: safeHexColor(tg.color) }}>#</span>
+                          {tg.name}
+                        </span>
+                        <span className="text-[11px] font-mono tabular-nums text-[var(--text-muted)]">
+                          {tg.usage_count ?? 0} {t('logsWord')}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => onEditTag(tg)}
+                          aria-label={`${t('edit')}: ${tg.name}`}
+                          className="p-1.5 rounded text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onDeleteTag(tg)}
+                          aria-label={`${t('delete')}: ${tg.name}`}
+                          className="p-1.5 rounded text-red-400 hover:bg-red-500/10"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {activeTab === 'data' && (
+          <div className="space-y-6">
+            {/* Export */}
+            <div className="p-4 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)] space-y-3">
+              <div>
+                <h3 className="text-xs font-semibold text-[var(--text-primary)]">{t('exportDataTitle')}</h3>
+                <p className="mt-0.5 text-xs text-[var(--text-secondary)]">{t('exportDataDesc')}</p>
+                {hasActiveFilters && (
+                  <p className="mt-1 text-[11px] text-[var(--text-muted)]">{t('exportFilteredNote')}</p>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={exportingFormat !== null}
+                  onClick={() => handleExportClick('json')}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>{exportingFormat === 'json' ? t('pleaseWait') : t('exportJson')}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={exportingFormat !== null}
+                  onClick={() => handleExportClick('csv')}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>{exportingFormat === 'csv' ? t('pleaseWait') : t('exportCsv')}</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Import */}
+            <div className="pt-4 border-t border-[var(--border-hairline)] space-y-3">
+              <div>
+                <h3 className="text-xs font-semibold text-[var(--text-primary)]">{t('importLogs')}</h3>
+                <p className="mt-0.5 text-xs text-[var(--text-secondary)]">{t('importDataDesc')}</p>
+              </div>
+              <ImportPanel lang={lang} initialFormat="json" onImport={onImport} />
+            </div>
+          </div>
+        )}
+
+        {activeTab === 'webhooks' && (
           <div className="space-y-5">
             <div>
               <h3 className="text-xs font-semibold text-[var(--text-primary)]">{t('apiTokensTitle')}</h3>
