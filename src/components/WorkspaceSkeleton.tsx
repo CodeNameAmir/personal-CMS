@@ -2,6 +2,8 @@ import React from 'react';
 import {
   BarChart3,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   Cloud,
   FolderPlus,
   Hash,
@@ -91,7 +93,7 @@ export const LogTableSkeleton: React.FC<{
   lang?: Language;
   rows?: number;
   embedded?: boolean;
-}> = ({ lang = 'en', rows = 7, embedded = false }) => {
+}> = ({ lang = 'en', rows = 6, embedded = false }) => {
   const t = getTranslator(lang);
 
   return (
@@ -126,34 +128,37 @@ export const LogTableSkeleton: React.FC<{
               const tagCount = TAG_COUNTS[idx % TAG_COUNTS.length];
               return (
                 <tr key={idx}>
-                  <td className="py-3 ps-4 pe-2 align-middle">
+                  <td className="py-2.5 ps-4 pe-2 align-middle">
                     <div className="w-4 h-4 rounded skeleton-shimmer" />
                   </td>
-                  <td className="py-3 px-2 align-middle">
-                    <div className="w-3.5 h-3.5 rounded-full skeleton-shimmer mx-auto" />
+                  <td className="py-2.5 px-2 align-middle">
+                    <div className="w-5 h-5 rounded skeleton-shimmer" />
                   </td>
-                  <td className="py-3 px-3 align-middle">
-                    <div className="h-5 w-20 rounded-md skeleton-shimmer" />
+                  <td className="py-2.5 px-3 align-middle">
+                    <div className="inline-flex items-center gap-2">
+                      <span className="w-2 h-2 rounded-full skeleton-shimmer shrink-0" />
+                      <span className="h-3.5 w-16 rounded skeleton-shimmer" />
+                    </div>
                   </td>
-                  <td className="py-3 px-3 align-middle">
+                  <td className="py-2.5 px-3 align-middle">
                     <div className={`h-4 rounded skeleton-shimmer ${msgWidth}`} />
                   </td>
-                  <td className="py-3 px-3 align-middle">
-                    <div className="flex items-center gap-1.5">
+                  <td className="py-2.5 px-3 align-middle">
+                    <div className="flex items-center gap-2">
                       {Array.from({ length: tagCount }).map((__, tIdx) => (
                         <div
                           key={tIdx}
-                          className={`h-5 rounded-md skeleton-shimmer ${tIdx === 0 ? 'w-14' : 'w-12'}`}
+                          className={`h-3.5 rounded skeleton-shimmer ${tIdx === 0 ? 'w-14' : 'w-12'}`}
                         />
                       ))}
                     </div>
                   </td>
-                  <td className="py-3 px-3 align-middle">
+                  <td className="py-2.5 px-3 align-middle">
                     <div className="flex justify-end">
                       <div className="h-3.5 w-16 rounded skeleton-shimmer" />
                     </div>
                   </td>
-                  <td className="py-3 ps-2 pe-4 align-middle">
+                  <td className="py-2.5 ps-2 pe-4 align-middle">
                     <div className="flex justify-end">
                       <div className="w-6 h-6 rounded-md skeleton-shimmer" />
                     </div>
@@ -187,6 +192,60 @@ export const LogTableSkeleton: React.FC<{
           </div>
         ))}
       </div>
+
+      {/* Static Pagination footer to prevent bottom layout jump */}
+      {!embedded && (
+        <div className="px-4 py-3 border-t border-[var(--border-hairline)] flex flex-wrap items-center justify-between gap-3 text-xs text-[var(--text-secondary)]">
+          <div className="flex items-center gap-1.5">
+            <span>{t('showing')}</span>
+            <span className="inline-block h-3.5 w-4 rounded skeleton-shimmer align-middle" />
+            <span>{t('to')}</span>
+            <span className="inline-block h-3.5 w-5 rounded skeleton-shimmer align-middle" />
+            <span>{t('of')}</span>
+            <span className="inline-block h-3.5 w-6 rounded skeleton-shimmer align-middle" />
+            <span>{t('logsWord')}</span>
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              disabled
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] opacity-40"
+            >
+              {lang === 'fa' ? <ChevronRight className="w-3.5 h-3.5" /> : <ChevronLeft className="w-3.5 h-3.5" />}
+              <span>{t('prev')}</span>
+            </button>
+
+            <div className="hidden sm:flex items-center gap-1">
+              <span className="inline-flex items-center justify-center min-w-[28px] h-7 px-2 rounded-md bg-[var(--accent)] text-white font-mono tabular-nums font-medium opacity-80">
+                1
+              </span>
+            </div>
+
+            <button
+              type="button"
+              disabled
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] opacity-40"
+            >
+              <span>{t('next')}</span>
+              {lang === 'fa' ? <ChevronLeft className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+            </button>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <label htmlFor="skeleton-page-size">{t('perPage')}</label>
+            <select
+              id="skeleton-page-size"
+              disabled
+              value={20}
+              onChange={() => {}}
+              className="px-2 py-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-primary)] font-mono tabular-nums opacity-80"
+            >
+              <option value={20}>20</option>
+            </select>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
@@ -500,7 +559,7 @@ export const WorkspaceShellSkeleton: React.FC<WorkspaceShellSkeletonProps> = ({
                 </div>
               </div>
 
-              <LogTableSkeleton lang={lang} rows={7} />
+              <LogTableSkeleton lang={lang} rows={6} />
             </>
           )}
         </main>

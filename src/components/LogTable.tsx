@@ -639,10 +639,24 @@ export const LogTable: React.FC<LogTableProps> = ({
 
         {/* Pagination */}
         <div className="px-4 py-3 border-t border-[var(--border-hairline)] flex flex-wrap items-center justify-between gap-3 text-xs text-[var(--text-secondary)]">
-          <div>
-            {t('showing')} <span className="font-mono tabular-nums text-[var(--text-primary)]">{startIdx}</span> {t('to')}{' '}
-            <span className="font-mono tabular-nums text-[var(--text-primary)]">{endIdx}</span> {t('of')}{' '}
-            <span className="font-mono tabular-nums text-[var(--text-primary)]">{totalLogs}</span> {t('logsWord')}
+          <div className="flex items-center gap-1.5">
+            {loading && totalLogs === 0 ? (
+              <>
+                <span>{t('showing')}</span>
+                <span className="inline-block h-3.5 w-4 rounded skeleton-shimmer align-middle" />
+                <span>{t('to')}</span>
+                <span className="inline-block h-3.5 w-5 rounded skeleton-shimmer align-middle" />
+                <span>{t('of')}</span>
+                <span className="inline-block h-3.5 w-6 rounded skeleton-shimmer align-middle" />
+                <span>{t('logsWord')}</span>
+              </>
+            ) : (
+              <span>
+                {t('showing')} <span className="font-mono tabular-nums text-[var(--text-primary)]">{startIdx}</span> {t('to')}{' '}
+                <span className="font-mono tabular-nums text-[var(--text-primary)]">{endIdx}</span> {t('of')}{' '}
+                <span className="font-mono tabular-nums text-[var(--text-primary)]">{totalLogs}</span> {t('logsWord')}
+              </span>
+            )}
           </div>
 
           <div className="flex items-center gap-1.5">
