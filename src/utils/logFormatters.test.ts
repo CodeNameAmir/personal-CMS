@@ -15,6 +15,7 @@ import {
   safeHexColor,
   serializeLogsToCSV,
   serializeLogsToJSON,
+  serializeSelectedLogsToJSON,
 } from './logFormatters';
 import type { Category, LogEntry, LogFilters } from '../types/logbook';
 
@@ -113,6 +114,16 @@ test('CSV and JSON roundtrip preserves pinned status, category, and tags', () =>
   assert.equal(parsedJson.errors.length, 0);
   assert.equal(parsedJson.records.length, 2);
   assert.equal(parsedJson.records[1].category, 'API');
+
+  const selectedJson = JSON.parse(serializeSelectedLogsToJSON([sampleLogs[0]], sampleCategories)) as {
+    categories: Array<{ name: string }>;
+    logs: Array<{ id: string }>;
+  };
+  assert.equal(selectedJson.logs.length, 1);
+  assert.deepEqual(
+    selectedJson.categories.map((c) => c.name),
+    ['Deployment']
+  );
 });
 
 test('computeLogStats calculates category, tag, and pinned totals accurately', () => {

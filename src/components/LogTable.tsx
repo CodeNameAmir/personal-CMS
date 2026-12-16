@@ -1,6 +1,7 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  Check,
   CheckSquare,
   ChevronLeft,
   ChevronRight,
@@ -37,7 +38,7 @@ interface LogTableProps {
     tag?: string;
   }) => Promise<void> | void;
   onExportSelected: (format: 'json' | 'csv') => void;
-  onCopySelected: () => void;
+  onCopySelected: () => Promise<boolean>;
   onPageChange: (page: number) => void;
   onPageSizeChange: (size: number) => void;
   onViewDetail: (log: LogEntry) => void;
@@ -90,6 +91,35 @@ export const LogTable: React.FC<LogTableProps> = ({
   } | null>(null);
   const [bulkTagInput, setBulkTagInput] = useState('');
   const [bulkCategory, setBulkCategory] = useState('');
+  const [copiedSelected, setCopiedSelected] = useState(false);
+  const copiedTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (selectedIds.length === 0) {
+      setCopiedSelected(false);
+    }
+  }, [selectedIds.length]);
+
+  const handleCopySelectedClick = async () => {
+    const ok = await onCopySelected();
+    if (!ok) return;
+    setCopiedSelected(true);
+    if (copiedTimerRef.current !== null) {
+      window.clearTimeout(copiedTimerRef.current);
+    }
+    copiedTimerRef.current = window.setTimeout(() => {
+      setCopiedSelected(false);
+      copiedTimerRef.current = null;
+    }, 2000);
+  };
 
   useEffect(() => {
     if (!openMenu) return;
@@ -226,11 +256,21 @@ export const LogTable: React.FC<LogTableProps> = ({
             </form>
             <button
               type="button"
-              onClick={onCopySelected}
-              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] transition-colors whitespace-nowrap"
+              onClick={handleCopySelectedClick}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md border transition-[colors,transform,border-color,background-color] duration-200 active:scale-95 whitespace-nowrap ${
+                copiedSelected
+                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-400'
+                  : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-[var(--text-primary)]'
+              }`}
             >
-              <Copy className="w-3 h-3" />
-              <span>{t('copySelected')}</span>
+              {copiedSelected ? (
+                <Check className="w-3 h-3 animate-copy-pop" />
+              ) : (
+                <Copy className="w-3 h-3" />
+              )}
+              <span className={copiedSelected ? 'animate-copy-pop' : ''}>
+                {copiedSelected ? t('copied') : t('copySelectedJson')}
+              </span>
             </button>
             <button
               type="button"

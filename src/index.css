@@ -117,3 +117,22 @@
 ::-webkit-scrollbar-thumb:hover {
   background: var(--text-muted);
 }
+
+@keyframes copy-pop {
+  0% {
+    opacity: 0.4;
+    transform: scale(0.75);
+  }
+  65% {
+    opacity: 1;
+    transform: scale(1.12);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.animate-copy-pop {
+  animation: copy-pop 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}

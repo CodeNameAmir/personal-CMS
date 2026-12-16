@@ -432,6 +432,21 @@ export function serializeLogsToJSON(logs: LogEntry[], categories: Category[]): s
   );
 }
 
+export function serializeSelectedLogsToJSON(selectedLogs: LogEntry[], categories: Category[]): string {
+  const usedCategoryIds = new Set(
+    selectedLogs.map((log) => log.category_id).filter((id): id is string => Boolean(id))
+  );
+  const usedCategoryNames = new Set(
+    selectedLogs
+      .map((log) => log.category_name?.toLowerCase())
+      .filter((name): name is string => Boolean(name))
+  );
+  const selectedCategories = categories.filter(
+    (cat) => usedCategoryIds.has(cat.id) || usedCategoryNames.has(cat.name.toLowerCase())
+  );
+  return serializeLogsToJSON(selectedLogs, selectedCategories);
+}
+
 /**
  * Computes dashboard statistics without any log levels or file attachments.
  */

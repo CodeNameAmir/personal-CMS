@@ -65,6 +65,7 @@ import {
   normalizeAppPathname,
   resolveAuthRoute,
 } from './utils/authRouteGuard';
+import { serializeSelectedLogsToJSON } from './utils/logFormatters';
 
 const EMPTY_FILTERS: LogFilters = {
   q: '',
@@ -614,10 +615,17 @@ export default function App() {
     pushToast(`${t('exportedLabel')} ${format.toUpperCase()} (${selectedLogs.length})`, 'ok');
   };
 
-  const handleCopySelected = async () => {
+  const handleCopySelected = async (): Promise<boolean> => {
     const selectedLogs = pagedLogs.filter((l) => selectedIds.includes(l.id));
-    if (selectedLogs.length === 0) return;
-    await handleCopyText(selectedLogs.map((l) => l.message).join('\n\n'));
+    if (selectedLogs.length === 0) return false;
+    const jsonPayload = serializeSelectedLogsToJSON(selectedLogs, categories);
+    try {
+      await navigator.clipboard.writeText(jsonPayload);
+      return true;
+    } catch {
+      pushToast(t('unableCopy'), 'error');
+      return false;
+    }
   };
 
   const handleSaveTaxonomy = async (name: string, color: string, id?: string) => {

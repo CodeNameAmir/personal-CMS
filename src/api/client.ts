@@ -19,6 +19,7 @@ import {
   parseImportJSON,
   serializeLogsToCSV,
   serializeLogsToJSON,
+  serializeSelectedLogsToJSON,
 } from '../utils/logFormatters';
 import { SUPABASE_SETUP_SQL } from './supabaseSchema';
 
@@ -730,7 +731,7 @@ export function downloadSelectedLogs(
   const content =
     format === 'csv'
       ? serializeLogsToCSV(selectedLogs)
-      : serializeLogsToJSON(selectedLogs, categories);
+      : serializeSelectedLogsToJSON(selectedLogs, categories);
   const mime = format === 'csv' ? 'text/csv;charset=utf-8' : 'application/json;charset=utf-8';
   const filename = `logbook-selected-${new Date().toISOString().slice(0, 10)}.${format}`;
   triggerFileDownload(content, mime, filename);

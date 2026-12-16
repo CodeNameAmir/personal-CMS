@@ -227,6 +227,7 @@ export const translations = {
     deleting: 'Deleting…',
     noTagsYet: 'No tags created yet',
     copySelected: 'Copy',
+    copySelectedJson: 'Copy JSON',
     refreshLogs: 'Refresh',
   },
   fa: {
@@ -455,6 +456,7 @@ export const translations = {
     deleting: 'در حال حذف…',
     noTagsYet: 'هنوز تگی ساخته نشده',
     copySelected: 'کپی',
+    copySelectedJson: 'کپی JSON',
     refreshLogs: 'بروزرسانی',
   },
 } as const;
