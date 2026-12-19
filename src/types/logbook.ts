@@ -105,6 +105,7 @@ export interface AppConfig {
   supabaseUrl: string;
   supabasePublishableKey: string;
   supabaseConfigured: boolean;
+  turnstileSiteKey: string;
 }
 
 export interface ApiTokenRecord {

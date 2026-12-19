@@ -79,10 +79,37 @@ let cachedClient: SupabaseClient | null = null;
 const authBroadcast =
   typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('logbook_auth_events') : null;
 
+// Transient in-memory holder for the signup password ONLY (never persisted to storage, cookies, or URLs).
+// Used solely to auto-login immediately after email OTP verification and cleared in finally / view switches / logout.
+let pendingSignupCredentials: { email: string; password: string } | null = null;
+
+export function setPendingSignupCredentials(email: string, password: string): void {
+  const normalizedEmail = email.trim().toLowerCase();
+  if (!normalizedEmail || !password) {
+    pendingSignupCredentials = null;
+    return;
+  }
+  pendingSignupCredentials = { email: normalizedEmail, password };
+}
+
+export function getPendingSignupPasswordForEmail(email: string): string | null {
+  if (!pendingSignupCredentials) return null;
+  const normalizedEmail = email.trim().toLowerCase();
+  if (!normalizedEmail || pendingSignupCredentials.email !== normalizedEmail) {
+    return null;
+  }
+  return pendingSignupCredentials.password;
+}
+
+export function clearPendingSignupCredentials(): void {
+  pendingSignupCredentials = null;
+}
+
 export function subscribeAuthEvents(onSignedOut: () => void): () => void {
   if (!authBroadcast) return () => {};
   const listener = (ev: MessageEvent) => {
     if (ev.data === 'logout') {
+      clearPendingSignupCredentials();
       setStaticToken(null);
       onSignedOut();
     }
@@ -121,6 +148,8 @@ export class ApiError extends Error {
   }
 }
 
+export const DEFAULT_TURNSTILE_SITE_KEY = '0x4AAAAAAG0QV4EkASUoHG5K';
+
 function getBuildTimeConfig(): AppConfig {
   const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env || {};
   const supabaseUrl = (env.VITE_SUPABASE_URL || '').trim();
@@ -129,11 +158,13 @@ function getBuildTimeConfig(): AppConfig {
     env.VITE_SUPABASE_ANON_KEY ||
     ''
   ).trim();
+  const turnstileSiteKey = (env.VITE_TURNSTILE_SITE_KEY || DEFAULT_TURNSTILE_SITE_KEY).trim();
   return {
     bffEnabled: false,
     supabaseUrl,
     supabasePublishableKey,
     supabaseConfigured: Boolean(supabaseUrl && supabasePublishableKey),
+    turnstileSiteKey,
   };
 }
 
@@ -148,11 +179,17 @@ export async function fetchConfig(): Promise<AppConfig> {
       const buildCfg = getBuildTimeConfig();
       const url = (data.supabaseUrl || buildCfg.supabaseUrl || '').trim();
       const key = (data.supabasePublishableKey || buildCfg.supabasePublishableKey || '').trim();
+      const turnstileSiteKey = (
+        data.turnstileSiteKey ||
+        buildCfg.turnstileSiteKey ||
+        DEFAULT_TURNSTILE_SITE_KEY
+      ).trim();
       cachedConfig = {
         bffEnabled: data.bffEnabled !== false,
         supabaseUrl: url,
         supabasePublishableKey: key,
         supabaseConfigured: Boolean(url && key),
+        turnstileSiteKey,
       };
       return cachedConfig;
     }
@@ -199,8 +236,10 @@ function mapRpcError(
   const msg = err?.message || 'Supabase request failed';
   const code = err?.code || '';
 
-  if (msg.includes('RATE_LIMITED:')) {
-    const clean = msg.replace(/^.*RATE_LIMITED:\s*/i, '').trim() || 'Too many requests. Please try again later.';
+  if (msg.includes('RATE_LIMITED')) {
+    const clean =
+      msg.replace(/^.*RATE_LIMITED:\s*/i, '').replace(/^.*RATE_LIMITED\s*/i, '').trim() ||
+      'Too many requests. Please try again later.';
     throw new ApiError(clean, 429, 'RATE_LIMITED');
   }
 
@@ -221,6 +260,13 @@ function mapRpcError(
       passwordChangeRequiredHandler();
     }
     throw new ApiError(clean, 403, 'PASSWORD_CHANGE_REQUIRED');
+  }
+
+  if (msg.includes('EMAIL_NOT_VERIFIED')) {
+    const clean =
+      msg.replace(/^.*EMAIL_NOT_VERIFIED:\s*/i, '').trim() ||
+      'Please verify your email address before signing in.';
+    throw new ApiError(clean, 403, 'EMAIL_NOT_VERIFIED');
   }
 
   if (msg.includes('PUBLIC_SIGNUP_DISABLED:')) {
@@ -341,11 +387,239 @@ export async function login(payload: {
   return { user: normalizeUserSession(res.user) };
 }
 
-export async function signup(_payload: {
+export interface PublicSignupResult {
+  status: 'verification_pending' | 'email_delivery_failed';
+  code?: string;
+  email: string;
   username: string;
+  message: string;
+}
+
+export interface ResendOtpResult {
+  ok: true;
+  message: string;
+}
+
+export interface VerifyEmailResult {
+  ok: boolean;
+  verified?: boolean;
+  code?: 'INVALID_OTP' | 'OTP_EXPIRED' | 'OTP_LOCKED' | string;
+  message: string;
+}
+
+async function callPublicAuthEdgeFunction(payload: Record<string, unknown>): Promise<{
+  status: number;
+  ok: boolean;
+  data: Record<string, unknown> | null;
+}> {
+  const cfg = await fetchConfig();
+  if (!cfg.supabaseConfigured) {
+    throw new ApiError(
+      'Supabase environment variables (VITE_SUPABASE_URL and VITE_SUPABASE_PUBLISHABLE_KEY) are not configured yet.',
+      503,
+      'SUPABASE_NOT_CONFIGURED'
+    );
+  }
+
+  const endpoint = `${cfg.supabaseUrl.replace(/\/+$/, '')}/functions/v1/public-auth`;
+  let res: Response;
+  try {
+    res = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        apikey: cfg.supabasePublishableKey,
+      },
+      body: JSON.stringify(payload),
+    });
+  } catch {
+    throw new ApiError(
+      'Unable to reach the authentication service. Please check your connection and try again.',
+      502,
+      'NETWORK_ERROR'
+    );
+  }
+
+  const raw = await res.json().catch(() => null);
+  const data = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : null;
+  return { status: res.status, ok: res.ok, data };
+}
+
+export async function publicSignup(payload: {
+  username: string;
+  email: string;
   password: string;
-}): Promise<{ user: UserSession }> {
-  throw new ApiError('Public registration is disabled.', 403, 'SIGNUP_DISABLED');
+  turnstileToken: string;
+}): Promise<PublicSignupResult> {
+  const normalizedUsername = payload.username.trim().toLowerCase();
+  const normalizedEmail = payload.email.trim().toLowerCase();
+
+  const { status, ok, data } = await callPublicAuthEdgeFunction({
+    action: 'signup',
+    username: normalizedUsername,
+    email: normalizedEmail,
+    password: payload.password,
+    turnstile_token: payload.turnstileToken,
+  });
+
+  const code = typeof data?.code === 'string' ? data.code : undefined;
+  const message =
+    typeof data?.message === 'string' && data.message.trim()
+      ? data.message.trim()
+      : typeof data?.error === 'string' && data.error.trim()
+        ? data.error.trim()
+        : '';
+  const responseEmail =
+    typeof data?.email === 'string' && data.email.trim()
+      ? data.email.trim().toLowerCase()
+      : normalizedEmail;
+  const responseUsername =
+    typeof data?.username === 'string' && data.username.trim()
+      ? data.username.trim().toLowerCase()
+      : normalizedUsername;
+
+  if (ok || status === 201) {
+    return {
+      status: 'verification_pending',
+      code,
+      email: responseEmail,
+      username: responseUsername,
+      message: message || 'Account created. Enter the 6-digit verification code sent to your email.',
+    };
+  }
+
+  if (status === 409 && code === 'EMAIL_PENDING_VERIFICATION') {
+    return {
+      status: 'verification_pending',
+      code,
+      email: responseEmail,
+      username: responseUsername,
+      message:
+        message ||
+        'This email is already pending verification. Enter your 6-digit code or request a new one below.',
+    };
+  }
+
+  if (status === 502 && code === 'EMAIL_DELIVERY_FAILED') {
+    return {
+      status: 'email_delivery_failed',
+      code,
+      email: responseEmail,
+      username: responseUsername,
+      message:
+        message ||
+        'Your account was created, but we could not send the verification email. Please request a new code below.',
+    };
+  }
+
+  const fallbackMessage =
+    code === 'EMAIL_TAKEN'
+      ? 'This email address is already registered.'
+      : code === 'USERNAME_TAKEN'
+        ? 'This username is already taken.'
+        : code === 'CAPTCHA_FAILED'
+          ? 'Verification check failed. Please complete the challenge again.'
+          : code === 'INVALID_USERNAME'
+            ? 'Username must be 2–64 characters using lowercase letters, numbers, dots, underscores, or hyphens.'
+            : code === 'INVALID_EMAIL'
+              ? 'Please enter a valid email address.'
+              : code === 'INVALID_PASSWORD'
+                ? 'Password does not meet the requirements.'
+                : code === 'RATE_LIMITED'
+                  ? 'Too many attempts. Please wait a moment and try again.'
+                  : 'Unable to create account. Please try again.';
+
+  throw new ApiError(message || fallbackMessage, status || 400, code);
+}
+
+export async function resendVerificationOtp(payload: {
+  email: string;
+  turnstileToken: string;
+}): Promise<ResendOtpResult> {
+  const normalizedEmail = payload.email.trim().toLowerCase();
+
+  const { status, ok, data } = await callPublicAuthEdgeFunction({
+    action: 'resend_otp',
+    email: normalizedEmail,
+    turnstile_token: payload.turnstileToken,
+  });
+
+  const code = typeof data?.code === 'string' ? data.code : undefined;
+  const message =
+    typeof data?.message === 'string' && data.message.trim()
+      ? data.message.trim()
+      : typeof data?.error === 'string' && data.error.trim()
+        ? data.error.trim()
+        : '';
+
+  if (ok) {
+    return {
+      ok: true,
+      message: message || 'If an unverified account exists for that email, a new verification code has been sent.',
+    };
+  }
+
+  const fallbackMessage =
+    code === 'CAPTCHA_FAILED'
+      ? 'Verification check failed. Please complete the challenge again.'
+      : code === 'OTP_COOLDOWN'
+        ? 'Please wait before requesting another verification code.'
+        : code === 'RATE_LIMITED'
+          ? 'Too many requests. Please try again later.'
+          : code === 'EMAIL_DELIVERY_FAILED'
+            ? 'Could not deliver the verification email right now. Please try again shortly.'
+            : 'Unable to resend verification code. Please try again.';
+
+  throw new ApiError(message || fallbackMessage, status || 400, code);
+}
+
+export async function verifyEmailOtp(payload: {
+  email: string;
+  code: string;
+}): Promise<VerifyEmailResult> {
+  const normalizedEmail = payload.email.trim().toLowerCase();
+  const normalizedCode = payload.code.trim();
+  const cfg = await fetchConfig();
+
+  if (cfg.bffEnabled) {
+    const res = await callBff<VerifyEmailResult>(
+      '/api/auth/verify-email',
+      {
+        method: 'POST',
+        body: JSON.stringify({ email: normalizedEmail, code: normalizedCode }),
+      },
+      { triggerUnauthorized: false }
+    );
+    return {
+      ok: Boolean(res?.ok),
+      verified: Boolean(res?.verified),
+      code: res?.code,
+      message:
+        typeof res?.message === 'string' && res.message.trim()
+          ? res.message.trim()
+          : res?.ok
+            ? 'Email verified successfully.'
+            : 'Invalid verification code.',
+    };
+  }
+
+  const res = await callStaticRpc<VerifyEmailResult>(
+    'lb_verify_email',
+    { p_email: normalizedEmail, p_code: normalizedCode },
+    { triggerUnauthorized: false }
+  );
+
+  return {
+    ok: Boolean(res?.ok),
+    verified: Boolean(res?.verified),
+    code: res?.code,
+    message:
+      typeof res?.message === 'string' && res.message.trim()
+        ? res.message.trim()
+        : res?.ok
+          ? 'Email verified successfully.'
+          : 'Invalid verification code.',
+  };
 }
 
 export async function restoreSession(): Promise<UserSession | null> {
@@ -376,6 +650,7 @@ export async function restoreSession(): Promise<UserSession | null> {
 }
 
 export async function logout(): Promise<void> {
+  clearPendingSignupCredentials();
   const cfg = await fetchConfig();
   authBroadcast?.postMessage('logout');
 

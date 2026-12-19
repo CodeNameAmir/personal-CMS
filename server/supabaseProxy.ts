@@ -94,6 +94,13 @@ export function mapSupabaseRpcError(
     return new BffError(clean, 403, 'PASSWORD_CHANGE_REQUIRED');
   }
 
+  if (msg.includes('EMAIL_NOT_VERIFIED')) {
+    const clean =
+      msg.replace(/^.*EMAIL_NOT_VERIFIED:\s*/i, '').trim() ||
+      'Please verify your email address before signing in.';
+    return new BffError(clean, 403, 'EMAIL_NOT_VERIFIED');
+  }
+
   if (msg.includes('PUBLIC_SIGNUP_DISABLED:')) {
     const clean =
       msg.replace(/^.*PUBLIC_SIGNUP_DISABLED:\s*/i, '').trim() ||

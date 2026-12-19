@@ -132,11 +132,17 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
   // Public runtime configuration (NEVER exposes secret/service_role keys)
   router.get('/config', (_req, res) => {
     const cfg = getSupabaseServerConfig();
+    const turnstileSiteKey = (
+      process.env.VITE_TURNSTILE_SITE_KEY ||
+      process.env.TURNSTILE_SITE_KEY ||
+      '0x4AAAAAAG0QV4EkASUoHG5K'
+    ).trim();
     res.json({
       bffEnabled: true,
       supabaseUrl: cfg.supabaseUrl,
       supabasePublishableKey: cfg.supabasePublishableKey,
       supabaseConfigured: cfg.supabaseConfigured,
+      turnstileSiteKey,
     });
   });
 
@@ -162,7 +168,7 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
       if (
         typeof body.username !== 'string' ||
         !username ||
-        username.length > 64 ||
+        username.length > 254 ||
         typeof password !== 'string' ||
         !password ||
         password.length > 128
@@ -186,6 +192,36 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
           must_change_password: Boolean(result.user.must_change_password),
         },
       });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/auth/verify-email', requireJsonContentType, async (req, res, next) => {
+    try {
+      const ip = getClientIp(req);
+      const body = requireBodyObject(req);
+      const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+      const code = typeof body.code === 'string' ? body.code.trim() : '';
+
+      if (!(await enforceLimit(res, 'verify_email_ip', ip, 20, 15 * 60_000))) return;
+      if (!(await enforceLimit(res, 'verify_email_addr', email || 'empty', 12, 15 * 60_000))) return;
+
+      if (!email || email.length > 254 || !email.includes('@') || !/^\d{6}$/.test(code)) {
+        throw new BffError('Please enter a valid email address and 6-digit verification code.', 400, 'VALIDATION_ERROR');
+      }
+
+      const result = await rpc<{
+        ok: boolean;
+        verified?: boolean;
+        code?: string;
+        message?: string;
+      }>('lb_verify_email', {
+        p_email: email,
+        p_code: code,
+      });
+
+      res.json(result);
     } catch (err) {
       next(err);
     }
@@ -942,7 +978,10 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
       contentSecurityPolicy: {
         directives: {
           defaultSrc: ["'self'"],
-          scriptSrc: isProd ? ["'self'"] : ["'self'", "'unsafe-inline'"],
+          scriptSrc: isProd
+            ? ["'self'", 'https://challenges.cloudflare.com']
+            : ["'self'", "'unsafe-inline'", 'https://challenges.cloudflare.com'],
+          frameSrc: ["'self'", 'https://challenges.cloudflare.com'],
           styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
           fontSrc: ["'self'", 'https://fonts.gstatic.com', 'data:'],
           imgSrc: ["'self'", 'data:', 'blob:'],
@@ -950,6 +989,7 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
             "'self'",
             ...(!isProd ? ['ws://localhost:*', 'ws://127.0.0.1:*'] : []),
             ...(supabaseOrigin ? [supabaseOrigin] : []),
+            'https://challenges.cloudflare.com',
           ],
           objectSrc: ["'none'"],
           baseUri: ["'self'"],

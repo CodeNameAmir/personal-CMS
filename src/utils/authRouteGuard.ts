@@ -27,9 +27,14 @@ export function resolveAuthRoute(params: {
   }
 
   if (!params.user) {
+    const isPublicAuthPath =
+      normalizedPath === '/' ||
+      normalizedPath === '/login' ||
+      normalizedPath === '/signup' ||
+      normalizedPath === '/verify-email';
     return {
       kind: 'auth',
-      redirectTo: normalizedPath === '/' || normalizedPath === '/login' ? null : '/',
+      redirectTo: isPublicAuthPath ? null : '/',
     };
   }
 
@@ -40,7 +45,12 @@ export function resolveAuthRoute(params: {
     };
   }
 
-  if (normalizedPath === MANDATORY_PASSWORD_CHANGE_PATH || normalizedPath === '/login') {
+  if (
+    normalizedPath === MANDATORY_PASSWORD_CHANGE_PATH ||
+    normalizedPath === '/login' ||
+    normalizedPath === '/signup' ||
+    normalizedPath === '/verify-email'
+  ) {
     return {
       kind: 'workspace',
       tab: 'logs',

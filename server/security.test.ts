@@ -812,3 +812,84 @@ test('Mandatory password change BFF flow: login, session restore, route blocking
     }
   );
 });
+
+test('EMAIL_NOT_VERIFIED maps to HTTP 403 and public config/CSP permit Turnstile without secrets', async () => {
+  const err = mapSupabaseRpcError(400, {
+    message: 'EMAIL_NOT_VERIFIED: Please verify your email address before signing in.',
+    code: 'P0001',
+  });
+  assert.equal(err.status, 403);
+  assert.equal(err.code, 'EMAIL_NOT_VERIFIED');
+  assert.match(err.message, /verify your email/i);
+
+  await withTestServer(
+    (fn, params) => {
+      if (fn === 'lb_login') {
+        assert.equal(params.p_username, `${'a'.repeat(60)}@example.com`);
+        return {
+          token: 'lbs_email_login_token',
+          user: { id: '44444444-4444-4444-8444-444444444444', username: 'alice', must_change_password: false },
+        };
+      }
+      if (fn === 'lb_verify_email') {
+        if (params.p_code === '123456') {
+          return { ok: true, verified: true, message: 'Email verified.' };
+        }
+        return { ok: false, code: 'INVALID_OTP', message: 'Invalid verification code.' };
+      }
+      return null;
+    },
+    async (baseUrl) => {
+      const cfgRes = await fetch(`${baseUrl}/api/config`);
+      assert.equal(cfgRes.status, 200);
+      const csp = cfgRes.headers.get('content-security-policy') || '';
+      assert.match(csp, /script-src[^;]*https:\/\/challenges\.cloudflare\.com/);
+      assert.match(csp, /frame-src[^;]*https:\/\/challenges\.cloudflare\.com/);
+      assert.match(csp, /connect-src[^;]*https:\/\/challenges\.cloudflare\.com/);
+      const cfgBody = await cfgRes.json();
+      assert.equal(cfgBody.turnstileSiteKey, '0x4AAAAAAG0QV4EkASUoHG5K');
+      assert.equal('turnstileSecretKey' in cfgBody, false);
+      assert.equal('resendApiKey' in cfgBody, false);
+
+      // Email identifier > 64 chars is accepted on login
+      const longEmail = `${'a'.repeat(60)}@example.com`;
+      const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: JSON.stringify({ username: longEmail, password: 'valid-password' }),
+      });
+      assert.equal(loginRes.status, 200);
+
+      // Invalid OTP format rejected with 400
+      const badOtpRes = await fetch(`${baseUrl}/api/auth/verify-email`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: JSON.stringify({ email: 'alice@example.com', code: '12ab' }),
+      });
+      assert.equal(badOtpRes.status, 400);
+
+      // Valid OTP payload forwarded to lb_verify_email
+      const verifyOkRes = await fetch(`${baseUrl}/api/auth/verify-email`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: JSON.stringify({ email: 'Alice@Example.com', code: '123456' }),
+      });
+      assert.equal(verifyOkRes.status, 200);
+      assert.deepEqual(await verifyOkRes.json(), {
+        ok: true,
+        verified: true,
+        message: 'Email verified.',
+      });
+    }
+  );
+});
+

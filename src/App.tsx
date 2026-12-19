@@ -737,6 +737,8 @@ export default function App() {
       <AuthScreen
         theme={theme}
         lang={lang}
+        initialPath={pathname}
+        onNavigate={navigateTo}
         onChangeTheme={setTheme}
         onChangeLang={setLang}
         onAuthenticated={(loggedInUser) => {

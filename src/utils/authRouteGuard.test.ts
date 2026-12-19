@@ -38,6 +38,16 @@ test('unauthenticated users render auth and redirect away from protected or forc
     { kind: 'auth', redirectTo: null }
   );
 
+  assert.deepEqual(
+    resolveAuthRoute({ restoringSession: false, user: null, pathname: '/signup' }),
+    { kind: 'auth', redirectTo: null }
+  );
+
+  assert.deepEqual(
+    resolveAuthRoute({ restoringSession: false, user: null, pathname: '/verify-email' }),
+    { kind: 'auth', redirectTo: null }
+  );
+
   for (const pathname of ['/stats', '/logs', '/categories', '/tags', '/settings', '/exports', MANDATORY_PASSWORD_CHANGE_PATH]) {
     assert.deepEqual(
       resolveAuthRoute({ restoringSession: false, user: null, pathname }),
@@ -70,6 +80,14 @@ test('existing user with must_change_password = false can access dashboard and s
   );
   assert.deepEqual(
     resolveAuthRoute({ restoringSession: false, user: normalUser, pathname: '/login' }),
+    { kind: 'workspace', tab: 'logs', redirectTo: '/' }
+  );
+  assert.deepEqual(
+    resolveAuthRoute({ restoringSession: false, user: normalUser, pathname: '/signup' }),
+    { kind: 'workspace', tab: 'logs', redirectTo: '/' }
+  );
+  assert.deepEqual(
+    resolveAuthRoute({ restoringSession: false, user: normalUser, pathname: '/verify-email' }),
     { kind: 'workspace', tab: 'logs', redirectTo: '/' }
   );
 });
