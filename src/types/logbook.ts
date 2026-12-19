@@ -1,4 +1,4 @@
-export type ThemeId = 'dark' | 'midnight' | 'light';
+export type ThemeId = 'dark' | 'midnight' | 'forest' | 'royal' | 'warm' | 'light';
 
 export type Language = 'en' | 'fa';
 

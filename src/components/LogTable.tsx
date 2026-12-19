@@ -2,22 +2,25 @@ import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   Check,
-  CheckSquare,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Copy,
   Download,
+  Eye,
+  FileSpreadsheet,
   FileText,
+  Folder,
+  Hash,
   MoreVertical,
   Pencil,
   Pin,
   PinOff,
   Plus,
-  Square,
   Trash2,
 } from 'lucide-react';
 import { getTranslator } from '../i18n/translations';
-import type { Category, Language, LogEntry } from '../types/logbook';
+import type { Category, Language, LogEntry, Tag } from '../types/logbook';
 import { formatExactTime, formatRelativeTime, safeHexColor } from '../utils/logFormatters';
 import { LogTableSkeleton } from './WorkspaceSkeleton';
 
@@ -29,6 +32,7 @@ interface LogTableProps {
   page: number;
   pageSize: number;
   categories: Category[];
+  tags: Tag[];
   selectedIds: string[];
   onToggleSelect: (id: string) => void;
   onToggleSelectAll: () => void;
@@ -54,6 +58,9 @@ interface LogTableProps {
   onClearFilters: () => void;
 }
 
+type BulkPopover = 'cat' | 'tag' | 'export' | null;
+type BulkFeedback = 'pin' | 'unpin' | 'cat' | 'tag' | 'export' | 'copy' | null;
+
 export const LogTable: React.FC<LogTableProps> = ({
   lang,
   logs,
@@ -62,6 +69,7 @@ export const LogTable: React.FC<LogTableProps> = ({
   page,
   pageSize,
   categories,
+  tags,
   selectedIds,
   onToggleSelect,
   onToggleSelectAll,
@@ -90,57 +98,64 @@ export const LogTable: React.FC<LogTableProps> = ({
     left?: number;
     right?: number;
   } | null>(null);
+  const [openBulkPop, setOpenBulkPop] = useState<BulkPopover>(null);
   const [bulkTagInput, setBulkTagInput] = useState('');
-  const [bulkCategory, setBulkCategory] = useState('');
-  const [copiedSelected, setCopiedSelected] = useState(false);
-  const [exportedBulkFormat, setExportedBulkFormat] = useState<'json' | 'csv' | null>(null);
-  const copiedTimerRef = useRef<number | null>(null);
-  const exportedTimerRef = useRef<number | null>(null);
+  const [feedback, setFeedback] = useState<BulkFeedback>(null);
+  const feedbackTimerRef = useRef<number | null>(null);
+  const bulkTagInputRef = useRef<HTMLInputElement>(null);
+  const bulkBarRef = useRef<HTMLDivElement>(null);
+
+  const flashFeedback = (kind: BulkFeedback, duration = 900) => {
+    setFeedback(kind);
+    if (feedbackTimerRef.current !== null) {
+      window.clearTimeout(feedbackTimerRef.current);
+    }
+    feedbackTimerRef.current = window.setTimeout(() => {
+      setFeedback(null);
+      feedbackTimerRef.current = null;
+    }, duration);
+  };
 
   useEffect(() => {
     return () => {
-      if (copiedTimerRef.current !== null) {
-        window.clearTimeout(copiedTimerRef.current);
-      }
-      if (exportedTimerRef.current !== null) {
-        window.clearTimeout(exportedTimerRef.current);
+      if (feedbackTimerRef.current !== null) {
+        window.clearTimeout(feedbackTimerRef.current);
       }
     };
   }, []);
 
   useEffect(() => {
     if (selectedIds.length === 0) {
-      setCopiedSelected(false);
-      setExportedBulkFormat(null);
-      setBulkCategory('');
+      setOpenBulkPop(null);
       setBulkTagInput('');
     }
   }, [selectedIds.length]);
 
-  const handleCopySelectedClick = async () => {
-    const ok = await onCopySelected();
-    if (!ok) return;
-    setCopiedSelected(true);
-    if (copiedTimerRef.current !== null) {
-      window.clearTimeout(copiedTimerRef.current);
+  useEffect(() => {
+    if (!openBulkPop) return;
+    if (openBulkPop === 'tag') {
+      const id = window.setTimeout(() => bulkTagInputRef.current?.focus(), 20);
+      return () => window.clearTimeout(id);
     }
-    copiedTimerRef.current = window.setTimeout(() => {
-      setCopiedSelected(false);
-      copiedTimerRef.current = null;
-    }, 2000);
-  };
+  }, [openBulkPop]);
 
-  const handleExportBulkClick = (format: 'json' | 'csv') => {
-    onExportSelected(format);
-    setExportedBulkFormat(format);
-    if (exportedTimerRef.current !== null) {
-      window.clearTimeout(exportedTimerRef.current);
-    }
-    exportedTimerRef.current = window.setTimeout(() => {
-      setExportedBulkFormat(null);
-      exportedTimerRef.current = null;
-    }, 1500);
-  };
+  useEffect(() => {
+    if (!openBulkPop) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (bulkBarRef.current && !bulkBarRef.current.contains(e.target as Node)) {
+        setOpenBulkPop(null);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpenBulkPop(null);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [openBulkPop]);
 
   useEffect(() => {
     if (!openMenu) return;
@@ -158,14 +173,50 @@ export const LogTable: React.FC<LogTableProps> = ({
     };
   }, [openMenu]);
 
+  const selectedLogs = logs.filter((l) => selectedIds.includes(l.id));
+  const allSelectedPinned = selectedLogs.length > 0 && selectedLogs.every((l) => l.pinned);
+
+  const handleCopySelectedClick = async () => {
+    const ok = await onCopySelected();
+    if (!ok) return;
+    flashFeedback('copy', 1800);
+  };
+
+  const handleExportBulkClick = (format: 'json' | 'csv') => {
+    setOpenBulkPop(null);
+    onExportSelected(format);
+    flashFeedback('export', 900);
+  };
+
+  const handleBulkPinToggle = () => {
+    const actionType = allSelectedPinned ? 'unpin' : 'pin';
+    flashFeedback(actionType, 900);
+    void onBulkAction({ type: actionType });
+  };
+
+  const handleBulkCategorySelect = (categoryId: string | null) => {
+    setOpenBulkPop(null);
+    flashFeedback('cat', 900);
+    void onBulkAction({ type: 'category', category_id: categoryId });
+  };
+
+  const handleBulkTagSubmit = (tagName?: string) => {
+    const cleaned = (tagName ?? bulkTagInput).replace(/^#/, '').trim();
+    if (!cleaned) return;
+    if (!tagName) setBulkTagInput('');
+    setOpenBulkPop(null);
+    flashFeedback('tag', 900);
+    void onBulkAction({ type: 'add_tag', tag: cleaned });
+  };
+
   const handleToggleRowMenu = (log: LogEntry, triggerEl: HTMLButtonElement) => {
     if (openMenu?.log.id === log.id) {
       setOpenMenu(null);
       return;
     }
     const rect = triggerEl.getBoundingClientRect();
-    const menuWidth = 160;
-    const estimatedMenuHeight = 168;
+    const menuWidth = 190;
+    const estimatedMenuHeight = 200;
     const spaceBelow = window.innerHeight - rect.bottom;
     const openUpward = spaceBelow < estimatedMenuHeight + 8 && rect.top > spaceBelow;
     const isRtl = lang === 'fa' || getComputedStyle(document.documentElement).direction === 'rtl';
@@ -202,342 +253,431 @@ export const LogTable: React.FC<LogTableProps> = ({
 
   return (
     <div className="space-y-3">
-      {/* Bulk actions bar */}
+      {/* Sleek popover bulk actions bar matching reference HTML */}
       {selectedIds.length > 0 && (
-        <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)]">
-          <div className="flex items-center gap-3 text-sm">
-            <span className="font-mono tabular-nums font-medium">
-              {selectedIds.length} {t('selectedCount')}
+        <div
+          ref={bulkBarRef}
+          className="animate-bulk-reveal flex flex-wrap items-center justify-between gap-3 bg-[var(--bg-surface)] border border-[var(--border-strong)] rounded-[10px] px-[14px] py-[9px] text-[13px]"
+        >
+          <div className="flex items-center gap-[10px] shrink-0">
+            <span className="font-mono text-[12.5px] font-medium tabular-nums text-[var(--text-primary)]">
+              <strong className="font-semibold">{selectedIds.length}</strong>{' '}
+              <span className="font-sans font-normal text-[var(--text-secondary)]">
+                {t('selectedCount')}
+              </span>
             </span>
             <button
               type="button"
               onClick={onClearSelection}
-              className="text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] underline"
+              className="px-1 py-0.5 rounded text-[12.5px] text-[var(--text-muted)] hover:text-[var(--text-primary)] underline underline-offset-[3px]"
             >
               {t('clear')}
             </button>
           </div>
-          <div className="flex flex-wrap items-center gap-2">
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            {/* Smart Pin / Unpin toggle */}
             <button
               type="button"
-              onClick={() => onBulkAction({ type: 'pin' })}
-              className="px-2.5 py-1 text-xs font-medium rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] transition-colors whitespace-nowrap"
+              onClick={handleBulkPinToggle}
+              className={`inline-flex items-center justify-center gap-[5px] h-[30px] px-[10px] rounded-[7px] text-[12.5px] font-semibold border transition-colors whitespace-nowrap ${
+                feedback === 'pin'
+                  ? 'btn-feedback-pin'
+                  : feedback === 'unpin'
+                    ? 'btn-feedback-unpin'
+                    : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] hover:border-[var(--border-strong)]'
+              }`}
             >
-              {t('pin')}
+              {allSelectedPinned ? (
+                <PinOff className="w-[13px] h-[13px]" />
+              ) : (
+                <Pin className="w-[13px] h-[13px]" />
+              )}
+              <span>{allSelectedPinned ? t('unpin') : t('pin')}</span>
             </button>
-            <button
-              type="button"
-              onClick={() => onBulkAction({ type: 'unpin' })}
-              className="px-2.5 py-1 text-xs font-medium rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] transition-colors whitespace-nowrap"
-            >
-              {t('unpin')}
-            </button>
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                if (!bulkCategory) return;
-                onBulkAction({
-                  type: 'category',
-                  category_id: bulkCategory === '__none__' ? null : bulkCategory,
-                });
-                setBulkCategory('');
-              }}
-              className="flex items-center gap-1"
-            >
-              <select
-                aria-label={t('moveCategory')}
-                value={bulkCategory}
-                onChange={(e) => setBulkCategory(e.target.value)}
-                className="px-2.5 py-1 text-xs rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-primary)]"
-              >
-                <option value="">{t('moveCategory')}</option>
-                <option value="__none__">{t('uncategorized')}</option>
-                {categories.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.name}
-                  </option>
-                ))}
-              </select>
+
+            {/* Category Popover */}
+            <div className="relative inline-flex">
               <button
-                type="submit"
-                disabled={!bulkCategory}
-                className="px-2.5 py-1 text-xs font-medium rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
+                type="button"
+                aria-expanded={openBulkPop === 'cat'}
+                onClick={() => setOpenBulkPop((p) => (p === 'cat' ? null : 'cat'))}
+                className={`inline-flex items-center justify-center gap-[5px] h-[30px] px-[10px] rounded-[7px] text-[12.5px] font-semibold border transition-colors whitespace-nowrap ${
+                  feedback === 'cat'
+                    ? 'btn-feedback-category'
+                    : openBulkPop === 'cat'
+                      ? 'bg-[var(--bg-hover)] border-[var(--border-strong)] text-[var(--text-primary)]'
+                      : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] hover:border-[var(--border-strong)]'
+                }`}
               >
-                {t('apply')}
+                <Folder className="w-[13px] h-[13px]" />
+                <span>{t('colCategory')}</span>
+                <ChevronDown
+                  className={`w-3 h-3 opacity-65 transition-transform ${
+                    openBulkPop === 'cat' ? 'rotate-180' : ''
+                  }`}
+                />
               </button>
-            </form>
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                if (!bulkTagInput.trim()) return;
-                onBulkAction({ type: 'add_tag', tag: bulkTagInput.trim() });
-                setBulkTagInput('');
-              }}
-              className="flex items-center gap-1"
-            >
-              <input
-                type="text"
-                maxLength={32}
-                value={bulkTagInput}
-                onChange={(e) => setBulkTagInput(e.target.value)}
-                placeholder={t('addTagPlaceholder')}
-                aria-label={t('addTag')}
-                className="w-28 px-2.5 py-1 text-xs rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-primary)]"
-              />
+
+              {openBulkPop === 'cat' && (
+                <div className="animate-popover-reveal absolute top-[calc(100%+6px)] start-0 min-w-[190px] max-w-[260px] max-h-64 overflow-y-auto rounded-[9px] border border-[var(--border-strong)] bg-[var(--bg-surface)] p-[6px] shadow-[0_14px_34px_rgba(0,0,0,0.45)] z-50">
+                  <button
+                    type="button"
+                    onClick={() => handleBulkCategorySelect(null)}
+                    className="w-full flex items-center gap-2 px-[9px] py-[7px] rounded-[6px] text-[12.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] text-start"
+                  >
+                    <span className="w-2 h-2 rounded-full bg-[var(--text-muted)] shrink-0" />
+                    <span className="truncate">{t('uncategorized')}</span>
+                  </button>
+                  {categories.map((cat) => (
+                    <button
+                      key={cat.id}
+                      type="button"
+                      onClick={() => handleBulkCategorySelect(cat.id)}
+                      className="w-full flex items-center gap-2 px-[9px] py-[7px] rounded-[6px] text-[12.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] text-start"
+                    >
+                      <span
+                        className="w-2 h-2 rounded-full shrink-0"
+                        style={{ backgroundColor: safeHexColor(cat.color) }}
+                      />
+                      <span className="truncate">{cat.name}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Tag Popover */}
+            <div className="relative inline-flex">
               <button
-                type="submit"
-                disabled={!bulkTagInput.trim()}
-                className="px-2.5 py-1 text-xs font-medium rounded-md border border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
+                type="button"
+                aria-expanded={openBulkPop === 'tag'}
+                onClick={() => setOpenBulkPop((p) => (p === 'tag' ? null : 'tag'))}
+                className={`inline-flex items-center justify-center gap-[5px] h-[30px] px-[10px] rounded-[7px] text-[12.5px] font-semibold border transition-colors whitespace-nowrap ${
+                  feedback === 'tag'
+                    ? 'btn-feedback-tag'
+                    : openBulkPop === 'tag'
+                      ? 'bg-[var(--bg-hover)] border-[var(--border-strong)] text-[var(--text-primary)]'
+                      : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] hover:border-[var(--border-strong)]'
+                }`}
               >
-                {t('apply')}
+                <Hash className="w-[13px] h-[13px]" />
+                <span>{t('tag')}</span>
+                <ChevronDown
+                  className={`w-3 h-3 opacity-65 transition-transform ${
+                    openBulkPop === 'tag' ? 'rotate-180' : ''
+                  }`}
+                />
               </button>
-            </form>
+
+              {openBulkPop === 'tag' && (
+                <div className="animate-popover-reveal absolute top-[calc(100%+6px)] start-0 w-[238px] max-w-[260px] rounded-[9px] border border-[var(--border-strong)] bg-[var(--bg-surface)] p-2 shadow-[0_14px_34px_rgba(0,0,0,0.45)] z-50">
+                  <form
+                    className="flex items-center gap-1.5"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      handleBulkTagSubmit();
+                    }}
+                  >
+                    <input
+                      ref={bulkTagInputRef}
+                      type="text"
+                      maxLength={32}
+                      value={bulkTagInput}
+                      onChange={(e) => setBulkTagInput(e.target.value)}
+                      placeholder={t('tagNamePlaceholder')}
+                      className="flex-1 min-w-0 h-[30px] px-[9px] rounded-[7px] bg-[var(--bg-canvas)] border border-[var(--border-strong)] text-[12.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)]"
+                    />
+                    <button
+                      type="submit"
+                      disabled={!bulkTagInput.trim()}
+                      className="h-[30px] px-[10px] rounded-[7px] text-[12.5px] font-semibold bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] disabled:opacity-40 whitespace-nowrap"
+                    >
+                      {t('add')}
+                    </button>
+                  </form>
+
+                  {tags.length > 0 && (
+                    <div className="mt-2 pt-2 border-t border-[var(--border-hairline)] flex flex-wrap gap-[5px] max-h-[110px] overflow-y-auto">
+                      {tags.slice(0, 8).map((tg) => (
+                        <button
+                          key={tg.id}
+                          type="button"
+                          onClick={() => handleBulkTagSubmit(tg.name)}
+                          className="inline-flex items-center gap-[3px] bg-[var(--bg-elevated)] border border-[var(--border-hairline)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] px-[7px] py-[2px] rounded-[5px] font-mono text-[11.5px]"
+                        >
+                          <span style={{ color: safeHexColor(tg.color) }} className="font-bold">
+                            #
+                          </span>
+                          <span>{tg.name}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <span className="w-px h-[18px] bg-[var(--border-strong)] mx-0.5 shrink-0" aria-hidden="true" />
+
+            {/* Copy JSON */}
             <button
               type="button"
               onClick={handleCopySelectedClick}
-              className={`inline-grid items-center justify-items-center px-2.5 py-1 text-xs font-medium rounded-md border transition-[color,background-color,border-color,transform] duration-200 whitespace-nowrap ${
-                copiedSelected
-                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-400'
-                  : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)] text-[var(--text-primary)]'
+              className={`inline-flex items-center justify-center gap-[5px] h-[30px] px-[10px] rounded-[7px] text-[12.5px] font-semibold border transition-colors whitespace-nowrap ${
+                feedback === 'copy'
+                  ? 'btn-feedback-copy'
+                  : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] hover:border-[var(--border-strong)]'
               }`}
             >
-              <span
-                aria-hidden={copiedSelected}
-                className={`col-start-1 row-start-1 inline-flex items-center gap-1 transition-[opacity,transform] duration-200 ${
-                  copiedSelected ? 'opacity-0 scale-90 pointer-events-none' : 'opacity-100 scale-100'
+              {feedback === 'copy' ? (
+                <>
+                  <Check className="w-[13px] h-[13px]" />
+                  <span>{t('copied')}</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="w-[13px] h-[13px]" />
+                  <span>{t('copySelectedJson')}</span>
+                </>
+              )}
+            </button>
+
+            {/* Export Popover */}
+            <div className="relative inline-flex">
+              <button
+                type="button"
+                aria-expanded={openBulkPop === 'export'}
+                onClick={() => setOpenBulkPop((p) => (p === 'export' ? null : 'export'))}
+                className={`inline-flex items-center justify-center gap-[5px] h-[30px] px-[10px] rounded-[7px] text-[12.5px] font-semibold border transition-colors whitespace-nowrap ${
+                  feedback === 'export'
+                    ? 'btn-feedback-export'
+                    : openBulkPop === 'export'
+                      ? 'bg-[var(--bg-hover)] border-[var(--border-strong)] text-[var(--text-primary)]'
+                      : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] hover:border-[var(--border-strong)]'
                 }`}
               >
-                <Copy className="w-3 h-3 shrink-0" />
-                <span>{t('copySelectedJson')}</span>
-              </span>
-              <span
-                aria-hidden={!copiedSelected}
-                className={`col-start-1 row-start-1 inline-flex items-center gap-1 transition-[opacity,transform] duration-200 ${
-                  copiedSelected ? 'opacity-100 scale-100' : 'opacity-0 scale-90 pointer-events-none'
-                }`}
-              >
-                <Check className="w-3 h-3 shrink-0 animate-copy-pop" />
-                <span>{t('copied')}</span>
-              </span>
-            </button>
-            <button
-              type="button"
-              onClick={() => handleExportBulkClick('json')}
-              className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md border transition-colors whitespace-nowrap ${
-                exportedBulkFormat === 'json'
-                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-400'
-                  : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)]'
-              }`}
-            >
-              {exportedBulkFormat === 'json' ? (
-                <Check className="w-3 h-3 shrink-0 animate-copy-pop" />
-              ) : (
-                <Download className="w-3 h-3 shrink-0" />
+                <Download className="w-[13px] h-[13px]" />
+                <span>{t('exportBtn')}</span>
+                <ChevronDown
+                  className={`w-3 h-3 opacity-65 transition-transform ${
+                    openBulkPop === 'export' ? 'rotate-180' : ''
+                  }`}
+                />
+              </button>
+
+              {openBulkPop === 'export' && (
+                <div className="animate-popover-reveal absolute top-[calc(100%+6px)] end-0 min-w-[154px] rounded-[9px] border border-[var(--border-strong)] bg-[var(--bg-surface)] p-[6px] shadow-[0_14px_34px_rgba(0,0,0,0.45)] z-50">
+                  <button
+                    type="button"
+                    onClick={() => handleExportBulkClick('json')}
+                    className="w-full flex items-center gap-2 px-[9px] py-[7px] rounded-[6px] text-[12.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] text-start"
+                  >
+                    <FileText className="w-[13px] h-[13px]" />
+                    <span>{t('exportJson')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleExportBulkClick('csv')}
+                    className="w-full flex items-center gap-2 px-[9px] py-[7px] rounded-[6px] text-[12.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] text-start"
+                  >
+                    <FileSpreadsheet className="w-[13px] h-[13px]" />
+                    <span>{t('exportCsv')}</span>
+                  </button>
+                </div>
               )}
-              <span>{t('exportJson')}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => handleExportBulkClick('csv')}
-              className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-md border transition-colors whitespace-nowrap ${
-                exportedBulkFormat === 'csv'
-                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-400'
-                  : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] hover:bg-[var(--bg-hover)]'
-              }`}
-            >
-              {exportedBulkFormat === 'csv' ? (
-                <Check className="w-3 h-3 shrink-0 animate-copy-pop" />
-              ) : (
-                <Download className="w-3 h-3 shrink-0" />
-              )}
-              <span>{t('exportCsv')}</span>
-            </button>
+            </div>
+
+            <span className="w-px h-[18px] bg-[var(--border-strong)] mx-0.5 shrink-0" aria-hidden="true" />
+
+            {/* Delete */}
             <button
               type="button"
               onClick={() => onBulkAction({ type: 'delete' })}
-              className="px-2.5 py-1 text-xs font-medium rounded-md border border-red-500/30 text-red-400 hover:bg-red-500/10 transition-colors whitespace-nowrap"
+              className="btn-danger-hover inline-flex items-center justify-center gap-[5px] h-[30px] px-[10px] rounded-[7px] text-[12.5px] font-semibold border border-red-500/35 bg-[var(--danger-bg)] text-[var(--danger)] hover:bg-red-500/20 transition-colors whitespace-nowrap"
             >
-              {t('delete')}
+              <Trash2 className="w-[13px] h-[13px]" />
+              <span>{t('delete')}</span>
             </button>
           </div>
         </div>
       )}
 
       {/* Main data container */}
-      <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] overflow-hidden">
+      <div className="rounded-[12px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] overflow-hidden">
         {loading ? (
           <LogTableSkeleton lang={lang} rows={6} embedded />
         ) : logs.length === 0 ? (
-          <div className="py-16 px-6 text-center">
-            <FileText className="w-10 h-10 mx-auto text-[var(--text-muted)] opacity-50 mb-3" />
-            <p className="text-sm font-medium text-[var(--text-primary)]">
+          <div className="py-[54px] px-5 text-center flex flex-col items-center gap-2.5">
+            <FileText className="w-9 h-9 text-[var(--text-muted)] stroke-[1.5]" />
+            <h3 className="text-base font-semibold text-[var(--text-primary)]">
               {hasActiveFilters ? t('noLogsMatch') : t('noLogsYet')}
-            </p>
-            <p className="mt-1 text-xs text-[var(--text-secondary)]">
+            </h3>
+            <p className="text-[0.84rem] text-[var(--text-secondary)] max-w-[360px] mb-1.5">
               {hasActiveFilters ? t('noLogsMatchSub') : t('noLogsYetSub')}
             </p>
-            <div className="mt-5 flex items-center justify-center gap-2">
-              {hasActiveFilters ? (
-                <button
-                  type="button"
-                  onClick={onClearFilters}
-                  className="px-4 py-2 text-xs font-medium rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] transition-colors"
-                >
-                  {t('clearFilters')}
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={onNewLog}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] transition-colors"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>{t('addFirstLog')}</span>
-                </button>
-              )}
-            </div>
+            {hasActiveFilters ? (
+              <button
+                type="button"
+                onClick={onClearFilters}
+                className="px-[13px] py-[7px] text-[0.825rem] font-semibold rounded-[8px] border border-[var(--border-strong)] bg-[var(--bg-elevated)] hover:bg-[var(--bg-hover)] transition-colors"
+              >
+                {t('clearFilters')}
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={onNewLog}
+                className="inline-flex items-center gap-1.5 px-[13px] py-[7px] text-[0.825rem] font-semibold rounded-[8px] bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] transition-colors"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>{t('addFirstLog')}</span>
+              </button>
+            )}
           </div>
         ) : (
           <>
-            {/* Desktop table */}
+            {/* Desktop table matching reference HTML layout */}
             <div className="hidden md:block overflow-x-auto">
-              <table className="w-full border-collapse text-start">
+              <table className="w-full border-collapse table-fixed">
                 <thead>
-                  <tr className="border-b border-[var(--border-strong)] bg-[var(--bg-elevated)] text-xs font-medium text-[var(--text-secondary)]">
-                    <th className="w-10 py-3 ps-4 pe-2 text-start">
-                      <button
-                        type="button"
-                        onClick={onToggleSelectAll}
+                  <tr className="bg-transparent border-b border-[var(--border-hairline)] text-[11.5px] font-semibold text-[var(--text-secondary)]">
+                    <th className="w-[40px] py-[11px] px-3 text-start">
+                      <input
+                        type="checkbox"
+                        checked={allVisibleSelected}
+                        onChange={onToggleSelectAll}
                         aria-label={allVisibleSelected ? t('clear') : t('selectedCount')}
-                        className="text-[var(--text-muted)] hover:text-[var(--text-primary)] flex items-center"
-                      >
-                        {allVisibleSelected ? (
-                          <CheckSquare className="w-4 h-4 text-[var(--accent)]" />
-                        ) : (
-                          <Square className="w-4 h-4" />
-                        )}
-                      </button>
+                        className="w-[14px] h-[14px] rounded accent-[var(--accent)] cursor-pointer align-middle"
+                      />
                     </th>
-                    <th className="w-10 py-3 px-2" aria-label={t('pinned')} />
-                    <th className="w-36 py-3 px-3 text-start">{t('colCategory')}</th>
-                    <th className="py-3 px-3 text-start">{t('colMessage')}</th>
-                    <th className="w-56 py-3 px-3 text-start">{t('colTags')}</th>
-                    <th className="w-36 py-3 px-3 text-end">{t('colTime')}</th>
-                    <th className="w-16 py-3 ps-2 pe-4 text-end">{t('colActions')}</th>
+                    <th className="w-[32px] py-[11px] px-1" aria-label={t('pinned')} />
+                    <th className="w-[126px] py-[11px] px-3 text-start whitespace-nowrap">
+                      {t('colCategory')}
+                    </th>
+                    <th className="py-[11px] px-3 text-start whitespace-nowrap">
+                      {t('colMessage')}
+                    </th>
+                    <th className="w-[164px] py-[11px] px-3 text-start whitespace-nowrap">
+                      {t('colTags')}
+                    </th>
+                    <th className="w-[92px] py-[11px] px-3 text-start whitespace-nowrap">
+                      {t('colTime')}
+                    </th>
+                    <th className="w-[56px] py-[11px] px-3 text-end whitespace-nowrap">
+                      {t('colActions')}
+                    </th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-[var(--border-hairline)] text-sm">
-                  {logs.map((log) => {
+                <tbody className="text-[0.84rem]">
+                  {logs.map((log, idx) => {
                     const isSelected = selectedIds.includes(log.id);
                     const isMenuOpen = openMenu?.log.id === log.id;
+                    const isLast = idx === logs.length - 1;
                     return (
                       <tr
                         key={log.id}
-                        className={`transition-colors ${
+                        className={`h-[50.67px] transition-colors ${
+                          !isLast ? 'border-b border-[var(--border-hairline)]' : ''
+                        } ${
                           log.pinned
                             ? 'bg-[var(--pin-surface)] hover:bg-[var(--bg-hover)]'
                             : 'hover:bg-[var(--bg-hover)]'
                         }`}
                       >
-                        <td className="py-2.5 ps-4 pe-2 align-middle">
-                          <button
-                            type="button"
-                            onClick={() => onToggleSelect(log.id)}
+                        <td className="py-[11px] px-3 align-middle">
+                          <input
+                            type="checkbox"
+                            checked={isSelected}
+                            onChange={() => onToggleSelect(log.id)}
                             aria-label={`Select log ${log.message.slice(0, 24)}`}
-                            className="text-[var(--text-muted)] hover:text-[var(--text-primary)] flex items-center"
-                          >
-                            {isSelected ? (
-                              <CheckSquare className="w-4 h-4 text-[var(--accent)]" />
-                            ) : (
-                              <Square className="w-4 h-4" />
-                            )}
-                          </button>
+                            className="w-[14px] h-[14px] rounded accent-[var(--accent)] cursor-pointer align-middle"
+                          />
                         </td>
 
-                        <td className="py-2.5 px-2 align-middle">
+                        <td className="py-[11px] px-1 align-middle">
                           <button
                             type="button"
                             onClick={() => onTogglePin(log)}
                             aria-label={log.pinned ? t('unpin') : t('pin')}
                             title={log.pinned ? t('unpin') : t('pin')}
-                            className={`p-1 rounded transition-colors ${
+                            className={`p-1 rounded-[6px] inline-flex transition-colors ${
                               log.pinned
-                                ? 'text-[var(--pin-accent)] hover:bg-[var(--bg-elevated)]'
-                                : 'text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-elevated)]'
+                                ? 'text-[var(--pin-accent)]'
+                                : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
                             }`}
                           >
-                            <Pin className="w-3.5 h-3.5" />
+                            <Pin className="w-[15px] h-[15px]" />
                           </button>
                         </td>
 
-                        <td className="py-2.5 px-3 align-middle">
-                          <button
-                            type="button"
-                            onClick={() => log.category_id && onFilterCategory(log.category_id)}
-                            className="inline-flex items-center gap-2 text-xs font-medium text-[var(--text-primary)] hover:text-[var(--accent)] transition-colors max-w-[130px]"
-                            title={log.category_name || t('uncategorized')}
-                          >
-                            <span
-                              className="w-2 h-2 rounded-full shrink-0"
-                              style={{ backgroundColor: safeHexColor(log.category_color) }}
-                            />
-                            <span className="truncate">{log.category_name || t('uncategorized')}</span>
-                          </button>
+                        <td className="py-[11px] px-3 align-middle">
+                          {log.category_name ? (
+                            <button
+                              type="button"
+                              onClick={() => log.category_id && onFilterCategory(log.category_id)}
+                              className="inline-flex items-center gap-[7px] font-medium text-[var(--text-primary)] hover:text-[var(--accent)] whitespace-nowrap max-w-full"
+                              title={log.category_name}
+                            >
+                              <span
+                                className="w-2 h-2 rounded-full shrink-0"
+                                style={{ backgroundColor: safeHexColor(log.category_color) }}
+                              />
+                              <span className="truncate">{log.category_name}</span>
+                            </button>
+                          ) : (
+                            <span className="text-[var(--text-muted)]">—</span>
+                          )}
                         </td>
 
-                        <td className="py-2.5 px-3 align-middle max-w-[520px]">
+                        <td className="py-[11px] px-3 align-middle max-w-[560px]">
                           <button
                             type="button"
                             onClick={() => onViewDetail(log)}
                             dir="auto"
-                            className="w-full text-start text-sm text-[var(--text-primary)] hover:text-[var(--accent)] transition-colors truncate block"
+                            className="w-full text-start text-[var(--text-primary)] truncate block leading-[1.45] cursor-pointer"
                             title={log.message}
                           >
                             {log.message}
                           </button>
                         </td>
 
-                        <td className="py-2.5 px-3 align-middle">
+                        <td className="py-[11px] px-3 align-middle">
                           {log.tags.length === 0 ? (
-                            <span className="text-xs text-[var(--text-muted)]">—</span>
+                            <span className="text-[var(--text-muted)]">—</span>
                           ) : (
-                            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-                              {log.tags.slice(0, 4).map((tag) => (
+                            <div className="flex flex-nowrap overflow-hidden items-center gap-[10px]">
+                              {log.tags.map((tag) => (
                                 <button
                                   key={tag.id}
                                   type="button"
                                   onClick={() => onToggleTag(tag.name)}
-                                  className="inline-flex items-center gap-1 text-xs font-mono text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors"
+                                  className="inline-flex items-center gap-[2px] font-mono text-[0.77rem] font-medium text-[var(--text-primary)] hover:underline whitespace-nowrap shrink-0"
                                   title={`#${tag.name}`}
                                 >
                                   <span style={{ color: safeHexColor(tag.color) }}>#</span>
                                   <span>{tag.name}</span>
                                 </button>
                               ))}
-                              {log.tags.length > 4 && (
-                                <span className="text-[11px] font-mono text-[var(--text-muted)]">
-                                  +{log.tags.length - 4}
-                                </span>
-                              )}
                             </div>
                           )}
                         </td>
 
                         <td
-                          className="py-2.5 px-3 align-middle text-end text-xs font-mono tabular-nums text-[var(--text-secondary)] whitespace-nowrap"
+                          className="py-[11px] px-3 align-middle text-start font-mono tabular-nums text-[0.77rem] text-[var(--text-muted)] whitespace-nowrap"
                           title={formatExactTime(log.created_at)}
                         >
                           {formatRelativeTime(log.created_at)}
                         </td>
 
-                        <td className="py-2.5 ps-2 pe-4 align-middle text-end">
+                        <td className="py-[11px] px-3 align-middle text-end">
                           <button
                             type="button"
                             onClick={(e) => handleToggleRowMenu(log, e.currentTarget)}
                             aria-label={t('colActions')}
                             aria-haspopup="menu"
                             aria-expanded={isMenuOpen}
-                            className="p-1.5 rounded-md text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-elevated)] transition-colors"
+                            className="w-[30px] h-[30px] rounded-[7px] border border-transparent inline-flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] hover:border-[var(--border-hairline)]"
                           >
                             <MoreVertical className="w-4 h-4" />
                           </button>
@@ -549,131 +689,122 @@ export const LogTable: React.FC<LogTableProps> = ({
               </table>
             </div>
 
-            {/* Mobile card layout */}
-            <div className="md:hidden divide-y divide-[var(--border-hairline)]">
-              {logs.map((log) => (
-                <div
-                  key={log.id}
-                  className={`p-4 space-y-2.5 ${log.pinned ? 'bg-[var(--pin-surface)]' : ''}`}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <span
-                        className="w-2 h-2 rounded-full shrink-0"
-                        style={{ backgroundColor: safeHexColor(log.category_color) }}
-                      />
-                      <span className="text-xs font-medium text-[var(--text-primary)] truncate">
-                        {log.category_name || t('uncategorized')}
-                      </span>
-                      {log.pinned && (
-                        <span className="text-[11px] font-medium text-[var(--pin-accent)] flex items-center gap-1">
-                          <Pin className="w-3 h-3" />
-                          <span>{t('pinned')}</span>
-                        </span>
-                      )}
-                    </div>
-                    <span className="text-[11px] font-mono tabular-nums text-[var(--text-muted)] shrink-0">
-                      {formatRelativeTime(log.created_at)}
-                    </span>
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={() => onViewDetail(log)}
-                    dir="auto"
-                    className="w-full text-start text-sm text-[var(--text-primary)] line-clamp-3 leading-relaxed"
+            {/* Mobile card layout matching reference HTML */}
+            <div className="md:hidden p-3 flex flex-col gap-[10px]">
+              {logs.map((log) => {
+                const isSelected = selectedIds.includes(log.id);
+                return (
+                  <div
+                    key={log.id}
+                    className={`rounded-[10px] border bg-[var(--bg-elevated)] p-3 ${
+                      log.pinned ? 'border-amber-500/45' : 'border-[var(--border-hairline)]'
+                    }`}
                   >
-                    {log.message}
-                  </button>
-
-                  {log.tags.length > 0 && (
-                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-                      {log.tags.map((tag) => (
+                    <div className="flex items-center justify-between gap-2 mb-2">
+                      <div className="flex items-center gap-2 flex-wrap text-xs min-w-0">
+                        <input
+                          type="checkbox"
+                          checked={isSelected}
+                          onChange={() => onToggleSelect(log.id)}
+                          aria-label={`Select log ${log.message.slice(0, 24)}`}
+                          className="w-[14px] h-[14px] rounded accent-[var(--accent)] cursor-pointer"
+                        />
                         <button
-                          key={tag.id}
                           type="button"
-                          dir="ltr"
-                          onClick={() => onToggleTag(tag.name)}
-                          className="text-xs font-mono text-[var(--text-secondary)]"
+                          onClick={() => onTogglePin(log)}
+                          aria-label={log.pinned ? t('unpin') : t('pin')}
+                          className={`p-1 rounded-[6px] inline-flex ${
+                            log.pinned ? 'text-[var(--pin-accent)]' : 'text-[var(--text-muted)]'
+                          }`}
                         >
-                          <span style={{ color: safeHexColor(tag.color) }}>#</span>
-                          {tag.name}
+                          <Pin className="w-[14px] h-[14px]" />
                         </button>
-                      ))}
+                        {log.category_name ? (
+                          <span className="inline-flex items-center gap-[7px] font-medium text-[var(--text-primary)] truncate">
+                            <span
+                              className="w-2 h-2 rounded-full shrink-0"
+                              style={{ backgroundColor: safeHexColor(log.category_color) }}
+                            />
+                            <span className="truncate">{log.category_name}</span>
+                          </span>
+                        ) : (
+                          <span className="text-[var(--text-muted)]">{t('uncategorized')}</span>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={(e) => handleToggleRowMenu(log, e.currentTarget)}
+                        aria-label={t('colActions')}
+                        className="w-[30px] h-[30px] rounded-[7px] inline-flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] shrink-0"
+                      >
+                        <MoreVertical className="w-4 h-4" />
+                      </button>
                     </div>
-                  )}
 
-                  <div className="pt-1 flex items-center justify-end text-xs text-[var(--text-secondary)]">
-                    <div className="flex items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => onTogglePin(log)}
-                        aria-label={log.pinned ? t('unpin') : t('pin')}
-                        className="p-1.5 rounded hover:bg-[var(--bg-hover)]"
-                      >
-                        <Pin className="w-3.5 h-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onEditLog(log)}
-                        aria-label={t('edit')}
-                        className="p-1.5 rounded hover:bg-[var(--bg-hover)]"
-                      >
-                        <Pencil className="w-3.5 h-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onDeleteLog(log)}
-                        aria-label={t('delete')}
-                        className="p-1.5 rounded text-red-400 hover:bg-red-500/10"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                    <button
+                      type="button"
+                      onClick={() => onViewDetail(log)}
+                      dir="auto"
+                      className="w-full text-start text-[13.5px] leading-[1.5] text-[var(--text-primary)] mb-2 break-words"
+                    >
+                      {log.message}
+                    </button>
+
+                    {log.tags.length > 0 && (
+                      <div className="flex flex-wrap gap-2 mb-2">
+                        {log.tags.map((tag) => (
+                          <button
+                            key={tag.id}
+                            type="button"
+                            dir="ltr"
+                            onClick={() => onToggleTag(tag.name)}
+                            className="inline-flex items-center gap-[2px] font-mono text-[0.77rem] font-medium text-[var(--text-primary)] hover:underline"
+                          >
+                            <span style={{ color: safeHexColor(tag.color) }}>#</span>
+                            <span>{tag.name}</span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    <div className="flex items-center justify-between pt-2 border-t border-[var(--border-hairline)] text-[11.5px] text-[var(--text-muted)]">
+                      <span className="font-mono tabular-nums">{formatRelativeTime(log.created_at)}</span>
                     </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </>
         )}
 
         {/* Pagination */}
-        <div className="px-4 py-3 border-t border-[var(--border-hairline)] flex flex-wrap items-center justify-between gap-3 text-xs text-[var(--text-secondary)]">
-          <div className="flex items-center gap-1.5">
-            {loading && totalLogs === 0 ? (
-              <>
-                <span>{t('showing')}</span>
-                <span className="inline-block h-3.5 w-4 rounded skeleton-shimmer align-middle" />
-                <span>{t('to')}</span>
-                <span className="inline-block h-3.5 w-5 rounded skeleton-shimmer align-middle" />
-                <span>{t('of')}</span>
-                <span className="inline-block h-3.5 w-6 rounded skeleton-shimmer align-middle" />
-                <span>{t('logsWord')}</span>
-              </>
-            ) : (
-              <span>
-                {t('showing')} <span className="font-mono tabular-nums text-[var(--text-primary)]">{startIdx}</span> {t('to')}{' '}
-                <span className="font-mono tabular-nums text-[var(--text-primary)]">{endIdx}</span> {t('of')}{' '}
-                <span className="font-mono tabular-nums text-[var(--text-primary)]">{totalLogs}</span> {t('logsWord')}
-              </span>
-            )}
-          </div>
+        <div className="px-4 py-3 border-t border-[var(--border-hairline)] flex flex-wrap items-center justify-between gap-3 text-[0.8rem] text-[var(--text-secondary)]">
+          <span>
+            {t('showing')} <span className="tabular-nums text-[var(--text-primary)]">{startIdx}</span>{' '}
+            {t('to')} <span className="tabular-nums text-[var(--text-primary)]">{endIdx}</span>{' '}
+            {t('of')} <span className="tabular-nums text-[var(--text-primary)]">{totalLogs}</span>{' '}
+            {t('logsWord')}
+          </span>
 
           <div className="flex items-center gap-1.5">
             <button
               type="button"
               disabled={page <= 1}
               onClick={() => onPageChange(page - 1)}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-hover)] disabled:opacity-40 transition-colors"
+              className="inline-flex items-center gap-1 px-[10px] py-[5px] rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[0.78rem] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
             >
-              {lang === 'fa' ? <ChevronRight className="w-3.5 h-3.5" /> : <ChevronLeft className="w-3.5 h-3.5" />}
+              {lang === 'fa' ? (
+                <ChevronRight className="w-3.5 h-3.5" />
+              ) : (
+                <ChevronLeft className="w-3.5 h-3.5" />
+              )}
               <span>{t('prev')}</span>
             </button>
 
-            <div className="hidden sm:flex items-center gap-1">
+            <div className="hidden sm:flex items-center gap-1.5">
               {renderPageNumbers().map((p, idx) =>
                 p === '...' ? (
-                  <span key={`e-${idx}`} className="px-2 text-[var(--text-muted)]">
+                  <span key={`e-${idx}`} className="px-1.5 text-[var(--text-muted)]">
                     …
                   </span>
                 ) : (
@@ -681,10 +812,10 @@ export const LogTable: React.FC<LogTableProps> = ({
                     key={p}
                     type="button"
                     onClick={() => onPageChange(p)}
-                    className={`min-w-[28px] h-7 px-2 rounded-md font-mono tabular-nums transition-colors ${
+                    className={`min-w-[30px] h-[30px] px-2 rounded-[7px] text-[0.8rem] tabular-nums inline-flex items-center justify-center transition-colors ${
                       p === page
-                        ? 'bg-[var(--accent)] text-white font-medium'
-                        : 'border border-[var(--border-hairline)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-hover)]'
+                        ? 'bg-[var(--accent)] border border-[var(--accent)] text-white font-semibold'
+                        : 'border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
                     }`}
                   >
                     {p}
@@ -697,10 +828,14 @@ export const LogTable: React.FC<LogTableProps> = ({
               type="button"
               disabled={page >= totalPages || totalLogs === 0}
               onClick={() => onPageChange(page + 1)}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-hover)] disabled:opacity-40 transition-colors"
+              className="inline-flex items-center gap-1 px-[10px] py-[5px] rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[0.78rem] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
             >
               <span>{t('next')}</span>
-              {lang === 'fa' ? <ChevronLeft className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+              {lang === 'fa' ? (
+                <ChevronLeft className="w-3.5 h-3.5" />
+              ) : (
+                <ChevronRight className="w-3.5 h-3.5" />
+              )}
             </button>
           </div>
 
@@ -710,7 +845,7 @@ export const LogTable: React.FC<LogTableProps> = ({
               id="page-size-select"
               value={pageSize}
               onChange={(e) => onPageSizeChange(Number(e.target.value))}
-              className="px-2 py-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-primary)] font-mono tabular-nums"
+              className="px-[10px] py-[6px] rounded-[8px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-primary)] text-[0.825rem]"
             >
               <option value={10}>10</option>
               <option value={20}>20</option>
@@ -721,6 +856,7 @@ export const LogTable: React.FC<LogTableProps> = ({
         </div>
       </div>
 
+      {/* Row action menu matching reference HTML order */}
       {openMenu &&
         typeof document !== 'undefined' &&
         createPortal(
@@ -738,7 +874,7 @@ export const LogTable: React.FC<LogTableProps> = ({
                 left: openMenu.left,
                 right: openMenu.right,
               }}
-              className="fixed z-50 w-40 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] py-1 shadow-xl text-start"
+              className="animate-popover-reveal fixed z-50 min-w-[190px] rounded-[10px] border border-[var(--border-strong)] bg-[var(--bg-surface)] p-[6px] shadow-[0_14px_35px_rgba(0,0,0,0.35)] text-start"
             >
               <button
                 type="button"
@@ -746,25 +882,12 @@ export const LogTable: React.FC<LogTableProps> = ({
                 onClick={() => {
                   const target = openMenu.log;
                   setOpenMenu(null);
-                  onEditLog(target);
+                  onViewDetail(target);
                 }}
-                className="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                className="w-full flex items-center gap-2 px-[10px] py-[8px] rounded-[6px] text-[0.82rem] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] text-start"
               >
-                <Pencil className="w-3.5 h-3.5" />
-                <span>{t('edit')}</span>
-              </button>
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  const target = openMenu.log;
-                  setOpenMenu(null);
-                  onTogglePin(target);
-                }}
-                className="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-              >
-                {openMenu.log.pinned ? <PinOff className="w-3.5 h-3.5" /> : <Pin className="w-3.5 h-3.5" />}
-                <span>{openMenu.log.pinned ? t('unpin') : t('pin')}</span>
+                <Eye className="w-[13px] h-[13px]" />
+                <span>{t('viewDetails')}</span>
               </button>
               <button
                 type="button"
@@ -774,12 +897,42 @@ export const LogTable: React.FC<LogTableProps> = ({
                   setOpenMenu(null);
                   onCopyMessage(target.message);
                 }}
-                className="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                className="w-full flex items-center gap-2 px-[10px] py-[8px] rounded-[6px] text-[0.82rem] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] text-start"
               >
-                <Copy className="w-3.5 h-3.5" />
-                <span>{t('copyText')}</span>
+                <Copy className="w-[13px] h-[13px]" />
+                <span>{t('copy')}</span>
               </button>
-              <div className="my-1 border-t border-[var(--border-hairline)]" />
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const target = openMenu.log;
+                  setOpenMenu(null);
+                  onTogglePin(target);
+                }}
+                className="w-full flex items-center gap-2 px-[10px] py-[8px] rounded-[6px] text-[0.82rem] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] text-start"
+              >
+                {openMenu.log.pinned ? (
+                  <PinOff className="w-[13px] h-[13px]" />
+                ) : (
+                  <Pin className="w-[13px] h-[13px]" />
+                )}
+                <span>{openMenu.log.pinned ? t('unpin') : t('pin')}</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const target = openMenu.log;
+                  setOpenMenu(null);
+                  onEditLog(target);
+                }}
+                className="w-full flex items-center gap-2 px-[10px] py-[8px] rounded-[6px] text-[0.82rem] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] text-start"
+              >
+                <Pencil className="w-[13px] h-[13px]" />
+                <span>{t('edit')}</span>
+              </button>
+              <div className="h-px bg-[var(--border-hairline)] my-1" />
               <button
                 type="button"
                 role="menuitem"
@@ -788,9 +941,9 @@ export const LogTable: React.FC<LogTableProps> = ({
                   setOpenMenu(null);
                   onDeleteLog(target);
                 }}
-                className="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-red-400 hover:bg-red-500/10"
+                className="w-full flex items-center gap-2 px-[10px] py-[8px] rounded-[6px] text-[0.82rem] text-[var(--danger)] hover:bg-[var(--bg-hover)] text-start"
               >
-                <Trash2 className="w-3.5 h-3.5" />
+                <Trash2 className="w-[13px] h-[13px]" />
                 <span>{t('delete')}</span>
               </button>
             </div>

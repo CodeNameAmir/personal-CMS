@@ -95,7 +95,16 @@ export default function App() {
   const [theme, setTheme] = useState<ThemeId>(() => {
     try {
       const saved = localStorage.getItem('logbook_theme') as ThemeId | null;
-      if (saved === 'dark' || saved === 'midnight' || saved === 'light') return saved;
+      if (
+        saved === 'dark' ||
+        saved === 'midnight' ||
+        saved === 'forest' ||
+        saved === 'royal' ||
+        saved === 'warm' ||
+        saved === 'light'
+      ) {
+        return saved;
+      }
     } catch {
       // ignore
     }
@@ -795,36 +804,36 @@ export default function App() {
       />
 
       <div className="flex-1 min-w-0 flex flex-col">
-        {/* Top bar */}
-        <header className="sticky top-0 z-20 px-4 sm:px-6 py-3.5 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] flex items-center justify-between gap-4">
-          <div className="flex items-center gap-3 min-w-0">
+        {/* Top bar (64px sticky matching sidebar header) */}
+        <header className="sticky top-0 z-30 h-[64px] shrink-0 px-3 sm:px-6 border-b border-[var(--border-hairline)] bg-[var(--bg-surface)] flex items-center justify-between gap-3">
+          <div className="flex items-center gap-[10px] min-w-0">
             <button
               type="button"
               onClick={() => setMobileSidebarOpen(true)}
               aria-label={t('openNavigation')}
-              className="lg:hidden p-2 rounded-lg border border-[var(--border-hairline)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              className="lg:hidden w-[30px] h-[30px] rounded-[7px] border border-transparent inline-flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] hover:border-[var(--border-hairline)]"
             >
-              <Menu className="w-4 h-4" />
+              <Menu className="w-[18px] h-[18px]" />
             </button>
             <BrandLogo size={26} className="lg:hidden" />
-            <h1 className="text-base font-semibold tracking-tight text-[var(--text-primary)] truncate">
+            <h1 className="text-[0.95rem] sm:text-[1.05rem] font-bold tracking-[-0.015em] text-[var(--text-primary)] truncate">
               {activeTab === 'stats'
                 ? t('statistics')
                 : filters.pinnedOnly
-                  ? t('pinnedLogs')
+                  ? t('pinned')
                   : filters.categoryId
                     ? categories.find((c) => c.id === filters.categoryId)?.name || t('categoryLabel')
                     : t('allLogs')}
             </h1>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <button
               type="button"
               onClick={() => setEditingLog(null)}
-              className="inline-flex items-center gap-1.5 px-3 sm:px-3.5 py-2 rounded-lg text-xs font-medium bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] transition-colors whitespace-nowrap shrink-0"
+              className="btn-add-log inline-flex items-center justify-center gap-1.5 px-2.5 sm:px-[13px] py-[6px] sm:py-[7px] rounded-[8px] text-[0.78rem] sm:text-[0.825rem] font-semibold border border-[var(--accent)] bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] hover:border-[var(--accent-hover)] whitespace-nowrap shrink-0"
             >
-              <Plus className="w-3.5 h-3.5" />
+              <Plus className="plus-glyph w-3.5 h-3.5 stroke-[2.5]" />
               <span className="sm:hidden">{t('addShort')}</span>
               <span className="hidden sm:inline">{t('addLog')}</span>
             </button>
@@ -835,16 +844,16 @@ export default function App() {
               disabled={refreshingLogs}
               aria-label={t('refreshLogs')}
               title={t('refreshLogs')}
-              className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 ${
+              className={`inline-flex items-center justify-center gap-1.5 px-2.5 sm:px-[13px] py-[6px] sm:py-[7px] rounded-[8px] text-[0.78rem] sm:text-[0.825rem] font-semibold border transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 ${
                 justRefreshed
-                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-400'
-                  : 'border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)]'
+                  ? 'refresh-done border-emerald-500/45 bg-emerald-500/10 text-emerald-400'
+                  : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] hover:border-[var(--border-strong)]'
               }`}
             >
               {justRefreshed ? (
-                <Check className="w-3.5 h-3.5 shrink-0 animate-copy-pop" />
+                <Check className="w-[14px] h-[14px] shrink-0" />
               ) : (
-                <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${refreshingLogs ? 'animate-spin' : ''}`} />
+                <RefreshCw className={`w-[14px] h-[14px] shrink-0 ${refreshingLogs ? 'animate-spin' : ''}`} />
               )}
               <span className="hidden sm:inline">{t('refreshLogs')}</span>
             </button>
@@ -855,38 +864,38 @@ export default function App() {
                 type="button"
                 onClick={() => setUserMenuOpen((v) => !v)}
                 aria-expanded={userMenuOpen}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors whitespace-nowrap shrink-0"
+                className="inline-flex items-center justify-center gap-1.5 px-2.5 sm:px-[13px] py-[6px] sm:py-[7px] rounded-[8px] text-[0.78rem] sm:text-[0.825rem] font-semibold border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] hover:border-[var(--border-strong)] whitespace-nowrap shrink-0"
               >
-                <span className="max-w-[90px] truncate">{user.username}</span>
-                <ChevronDown className="w-3.5 h-3.5 text-[var(--text-muted)]" />
+                <span className="max-w-[96px] truncate">{user.username}</span>
+                <ChevronDown className="w-[13px] h-[13px] text-[var(--text-secondary)]" />
               </button>
 
               {userMenuOpen && (
                 <>
                   <div
-                    className="fixed inset-0 z-20"
+                    className="fixed inset-0 z-40"
                     onClick={() => setUserMenuOpen(false)}
                     aria-hidden="true"
                   />
-                  <div className="absolute end-0 mt-1.5 z-30 w-44 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-elevated)] py-1 shadow-lg">
+                  <div className="absolute end-0 top-[calc(100%+6px)] z-50 min-w-[190px] rounded-[10px] border border-[var(--border-strong)] bg-[var(--bg-surface)] p-[6px] shadow-[0_14px_35px_rgba(0,0,0,0.35)] animate-popover-reveal">
                     <button
                       type="button"
                       onClick={() => {
                         setUserMenuOpen(false);
                         setAccountModalOpen(true);
                       }}
-                      className="w-full flex items-center gap-2 px-3 py-2 text-xs text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
+                      className="w-full flex items-center gap-2 px-[10px] py-[8px] rounded-[6px] text-[0.82rem] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] text-start"
                     >
-                      <Settings className="w-3.5 h-3.5" />
+                      <Settings className="w-[14px] h-[14px] text-[var(--text-secondary)]" />
                       <span>{t('settings')}</span>
                     </button>
-                    <div className="my-1 border-t border-[var(--border-hairline)]" />
+                    <div className="h-px bg-[var(--border-hairline)] my-1" />
                     <button
                       type="button"
                       onClick={handleLogout}
-                      className="w-full flex items-center gap-2 px-3 py-2 text-xs text-red-400 hover:bg-red-500/10"
+                      className="w-full flex items-center gap-2 px-[10px] py-[8px] rounded-[6px] text-[0.82rem] text-[var(--danger)] hover:bg-[var(--bg-hover)] text-start"
                     >
-                      <LogOut className="w-3.5 h-3.5" />
+                      <LogOut className="w-[14px] h-[14px]" />
                       <span>{t('signOut')}</span>
                     </button>
                   </div>
@@ -897,9 +906,9 @@ export default function App() {
         </header>
 
         {/* Main Workspace Content */}
-        <main className="flex-1 p-4 sm:p-6 max-w-[1600px] w-full mx-auto space-y-4">
+        <main className="flex-1 px-[14px] py-[14px] sm:px-6 sm:pt-5 sm:pb-7 max-w-[1480px] w-full mx-auto space-y-4">
           {supabaseSqlPrompt && (
-            <div className="p-4 rounded-xl border border-amber-500/40 bg-amber-500/10 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="p-4 rounded-[12px] border border-amber-500/40 bg-amber-500/10 flex flex-wrap items-center justify-between gap-3 text-xs">
               <div>
                 <span className="font-semibold text-amber-300">{t('supabaseSqlHintTitle')}.</span>{' '}
                 <span className="text-[var(--text-secondary)]">{t('supabaseSqlHintDesc')}</span>
@@ -910,7 +919,7 @@ export default function App() {
                   await navigator.clipboard.writeText(supabaseSqlPrompt);
                   pushToast(t('copiedClipboard'), 'ok');
                 }}
-                className="px-3 py-1.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-strong)] font-medium hover:bg-[var(--bg-hover)]"
+                className="px-3 py-1.5 rounded-[8px] bg-[var(--bg-surface)] border border-[var(--border-strong)] font-medium hover:bg-[var(--bg-hover)]"
               >
                 {t('copySqlSchema')}
               </button>
@@ -919,10 +928,10 @@ export default function App() {
 
           {activeTab === 'logs' ? (
             <>
-              {/* Filter Bar (No Log Levels!) */}
-              <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3 flex flex-col lg:flex-row lg:items-center gap-2.5">
-                <div className="relative flex-1 min-w-[200px]">
-                  <Search className="w-4 h-4 absolute start-3 top-1/2 -translate-y-1/2 text-[var(--text-muted)]" />
+              {/* Filter Bar */}
+              <div className="rounded-[12px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3 flex flex-wrap items-center gap-[10px]">
+                <div className="relative flex-1 min-w-[220px] flex items-center">
+                  <Search className="w-[15px] h-[15px] absolute start-[11px] text-[var(--text-muted)] pointer-events-none" />
                   <input
                     ref={searchInputRef}
                     type="search"
@@ -931,16 +940,16 @@ export default function App() {
                     onChange={(e) => setSearchDraft(e.target.value)}
                     placeholder={t('searchPlaceholder')}
                     aria-label={t('searchPlaceholder')}
-                    className="w-full ps-9 pe-3 py-2 text-sm rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)]"
+                    className="w-full ps-[34px] pe-3 py-[8px] text-[0.84rem] rounded-[8px] bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)]"
                   />
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2">
+                <div className="flex flex-wrap items-center gap-[10px]">
                   <select
                     aria-label={t('allCategories')}
                     value={filters.categoryId}
                     onChange={(e) => handleFilterChange({ categoryId: e.target.value })}
-                    className="px-3 py-2 text-xs rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)]"
+                    className="px-[10px] py-[8px] text-[0.825rem] rounded-[8px] bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)]"
                   >
                     <option value="">{t('allCategories')}</option>
                     {categories.map((cat) => (
@@ -956,19 +965,19 @@ export default function App() {
                     aria-label="Filter from date"
                     value={filters.dateFrom}
                     onChange={(e) => handleFilterChange({ dateFrom: e.target.value })}
-                    className="px-3 py-2 text-xs font-mono rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)]"
+                    className="px-[10px] py-[8px] text-[0.825rem] rounded-[8px] bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)]"
                   />
 
                   <button
                     type="button"
                     onClick={() => handleFilterChange({ pinnedOnly: !filters.pinnedOnly })}
-                    className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap ${
+                    className={`inline-flex items-center gap-1.5 px-[13px] py-[7px] text-[0.825rem] font-semibold rounded-[8px] border transition-colors whitespace-nowrap ${
                       filters.pinnedOnly
-                        ? 'border-[var(--pin-accent)] bg-[var(--pin-surface)] text-[var(--text-primary)]'
-                        : 'border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+                        ? 'border-amber-500/50 bg-amber-500/10 text-[var(--pin-accent)]'
+                        : 'border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] hover:border-[var(--border-strong)]'
                     }`}
                   >
-                    <Pin className="w-3.5 h-3.5" />
+                    <Pin className="w-[14px] h-[14px]" />
                     <span>{t('pinned')}</span>
                   </button>
 
@@ -976,7 +985,7 @@ export default function App() {
                     <button
                       type="button"
                       onClick={handleClearFilters}
-                      className="inline-flex items-center gap-1 px-2.5 py-2 text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                      className="inline-flex items-center gap-1 px-2 py-[7px] text-[0.8rem] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                     >
                       <X className="w-3.5 h-3.5" />
                       <span>{t('clear')}</span>
@@ -1028,6 +1037,7 @@ export default function App() {
                 page={page}
                 pageSize={pageSize}
                 categories={categories}
+                tags={tags}
                 selectedIds={selectedIds}
                 onToggleSelect={(id) =>
                   setSelectedIds((prev) =>
@@ -1173,16 +1183,16 @@ export default function App() {
       )}
 
       {/* Toast stack */}
-      <div className="fixed bottom-4 end-4 z-[70] flex flex-col gap-2 pointer-events-none">
+      <div className="fixed bottom-5 end-5 z-[70] flex flex-col gap-2 pointer-events-none">
         {toasts.map((item) => (
           <div
             key={item.id}
-            className={`pointer-events-auto px-4 py-2.5 rounded-lg border text-xs font-medium shadow-lg ${
+            className={`pointer-events-auto px-[14px] py-[10px] rounded-[9px] border text-[0.82rem] shadow-[0_10px_25px_rgba(0,0,0,0.3)] ${
               item.kind === 'error'
-                ? 'bg-[var(--bg-elevated)] border-red-500/40 text-red-400'
+                ? 'bg-[var(--bg-surface)] border-red-500/40 text-[var(--danger)]'
                 : item.kind === 'ok'
-                  ? 'bg-[var(--bg-elevated)] border-emerald-500/40 text-emerald-400'
-                  : 'bg-[var(--bg-elevated)] border-[var(--border-strong)] text-[var(--text-primary)]'
+                  ? 'bg-[var(--bg-surface)] border-emerald-500/40 text-[var(--success)]'
+                  : 'bg-[var(--bg-surface)] border-[var(--border-strong)] text-[var(--text-primary)]'
             }`}
           >
             {item.message}

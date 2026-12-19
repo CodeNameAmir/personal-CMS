@@ -86,29 +86,29 @@ const ModalShell: React.FC<ModalShellProps> = ({
 
   return (
     <div
-      className={`fixed inset-0 ${zIndexClass} flex items-center justify-center bg-black/70 p-4`}
+      className={`fixed inset-0 ${zIndexClass} flex items-center justify-center bg-[var(--modal-backdrop)] backdrop-blur-[2px] p-4`}
       role="dialog"
       aria-modal="true"
       aria-label={title}
     >
       <div className="fixed inset-0" onClick={onClose} aria-hidden="true" />
       <div
-        className={`relative z-10 w-full ${maxWidth} max-h-[90vh] flex flex-col rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] overflow-hidden`}
+        className={`relative z-10 w-full ${maxWidth} max-h-[90vh] flex flex-col rounded-[14px] border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-[0_24px_60px_rgba(0,0,0,0.45)] overflow-hidden`}
       >
-        <div className="flex items-center justify-between px-5 py-4 border-b border-[var(--border-hairline)]">
-          <h2 className="text-base font-semibold text-[var(--text-primary)]">{title}</h2>
+        <div className="flex items-center justify-between px-[22px] pt-[20px] pb-[14px] border-b border-[var(--border-hairline)]">
+          <h2 className="text-[1.05rem] font-bold text-[var(--text-primary)]">{title}</h2>
           <button
             type="button"
             onClick={onClose}
             aria-label={closeLabel}
-            className="p-1 rounded-md text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] transition-colors"
+            className="w-[30px] h-[30px] rounded-[7px] border border-transparent inline-flex items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] hover:border-[var(--border-hairline)] transition-colors"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
-        <div className="p-5 overflow-y-auto flex-1">{children}</div>
+        <div className="p-[22px] overflow-y-auto flex-1">{children}</div>
         {footer && (
-          <div className="px-5 py-3.5 border-t border-[var(--border-hairline)] flex items-center justify-end gap-2 bg-[var(--bg-surface)]">
+          <div className="px-[22px] py-3.5 border-t border-[var(--border-hairline)] flex items-center justify-end gap-2 bg-[var(--bg-surface)]">
             {footer}
           </div>
         )}
@@ -1466,18 +1466,18 @@ export const AccountModal: React.FC<AccountModalProps> = ({
       title={t('settingsTitle')}
       closeLabel={t('closeModal')}
       onClose={onClose}
-      maxWidth="max-w-2xl"
+      maxWidth="max-w-[700px]"
       closeOnEscape={closeOnEscape}
     >
       <div className="space-y-5">
-        {/* Settings tabs */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-1 p-1 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)]">
+        {/* Settings segmented tabs matching reference HTML */}
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-0.5 p-[3px] rounded-[9px] bg-[var(--bg-canvas)] border border-[var(--border-hairline)]">
           <button
             type="button"
             onClick={() => setActiveTab('general')}
-            className={`py-2 px-3 rounded-md text-xs font-medium transition-colors truncate ${
+            className={`py-[7px] px-2 rounded-[7px] text-[0.82rem] font-semibold transition-colors truncate ${
               activeTab === 'general'
-                ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)] border border-[var(--border-strong)]'
+                ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] border border-[var(--border-hairline)]'
                 : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] border border-transparent'
             }`}
           >
@@ -1486,38 +1486,35 @@ export const AccountModal: React.FC<AccountModalProps> = ({
           <button
             type="button"
             onClick={() => setActiveTab('taxonomy')}
-            className={`inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-md text-xs font-medium transition-colors truncate ${
+            className={`py-[7px] px-2 rounded-[7px] text-[0.82rem] font-semibold transition-colors truncate ${
               activeTab === 'taxonomy'
-                ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)] border border-[var(--border-strong)]'
+                ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] border border-[var(--border-hairline)]'
                 : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] border border-transparent'
             }`}
           >
-            <Folder className="w-3.5 h-3.5 shrink-0" />
-            <span className="truncate">{t('tabTaxonomy')}</span>
+            {t('tabTaxonomy')}
           </button>
           <button
             type="button"
             onClick={() => setActiveTab('data')}
-            className={`inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-md text-xs font-medium transition-colors truncate ${
+            className={`py-[7px] px-2 rounded-[7px] text-[0.82rem] font-semibold transition-colors truncate ${
               activeTab === 'data'
-                ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)] border border-[var(--border-strong)]'
+                ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] border border-[var(--border-hairline)]'
                 : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] border border-transparent'
             }`}
           >
-            <Download className="w-3.5 h-3.5 shrink-0" />
-            <span className="truncate">{t('tabImportExport')}</span>
+            {t('tabImportExport')}
           </button>
           <button
             type="button"
             onClick={() => setActiveTab('webhooks')}
-            className={`inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-md text-xs font-medium transition-colors truncate ${
+            className={`py-[7px] px-2 rounded-[7px] text-[0.82rem] font-semibold transition-colors truncate ${
               activeTab === 'webhooks'
-                ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)] border border-[var(--border-strong)]'
+                ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] border border-[var(--border-hairline)]'
                 : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] border border-transparent'
             }`}
           >
-            <Webhook className="w-3.5 h-3.5 shrink-0" />
-            <span className="truncate">{t('tabWebhooks')}</span>
+            {t('tabWebhooks')}
           </button>
         </div>
 
@@ -1567,34 +1564,37 @@ export const AccountModal: React.FC<AccountModalProps> = ({
               </div>
             </div>
 
-            {/* Theme */}
+            {/* Theme (all 6 themes from reference HTML) */}
             <div>
-              <span className="block text-xs font-medium text-[var(--text-secondary)] mb-2">
+              <span className="block text-[0.8rem] font-medium text-[var(--text-secondary)] mb-2">
                 {t('appearanceTheme')}
               </span>
-              <div className="grid grid-cols-3 gap-2">
+              <div className="grid grid-cols-3 gap-[10px]">
                 {(
                   [
-                    { id: 'dark', label: t('themeGraphite'), preview: '#0f1115' },
-                    { id: 'midnight', label: t('themeMidnight'), preview: '#0f172a' },
-                    { id: 'light', label: t('themeLight'), preview: '#f5f5f4' },
+                    { id: 'dark', label: t('themeGraphite'), preview: '#0f1014' },
+                    { id: 'midnight', label: t('themeMidnight'), preview: '#0b1120' },
+                    { id: 'forest', label: t('themeForest'), preview: '#0b1411' },
+                    { id: 'royal', label: t('themeRoyal'), preview: '#130e20' },
+                    { id: 'warm', label: t('themeWarm'), preview: '#16110e' },
+                    { id: 'light', label: t('themeLight'), preview: '#f4f4f6' },
                   ] as const
                 ).map((item) => (
                   <button
                     key={item.id}
                     type="button"
                     onClick={() => onChangeTheme(item.id)}
-                    className={`p-2.5 rounded-lg border text-start transition-colors ${
+                    className={`p-[10px] rounded-[10px] border text-start transition-colors ${
                       theme === item.id
-                        ? 'border-[var(--accent)] bg-[var(--bg-elevated)]'
-                        : 'border-[var(--border-hairline)] bg-[var(--bg-canvas)] hover:border-[var(--border-strong)]'
+                        ? 'border-[var(--accent)] text-[var(--text-primary)] bg-[var(--bg-canvas)]'
+                        : 'border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]'
                     }`}
                   >
                     <div
-                      className="w-full h-5 rounded border border-[var(--border-hairline)] mb-1.5"
+                      className="w-full h-[22px] rounded-[6px] border border-[var(--border-strong)] mb-2"
                       style={{ backgroundColor: item.preview }}
                     />
-                    <div className="text-xs font-medium text-[var(--text-primary)]">{item.label}</div>
+                    <div className="text-[0.8rem] font-medium">{item.label}</div>
                   </button>
                 ))}
               </div>
