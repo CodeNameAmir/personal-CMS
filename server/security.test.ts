@@ -1019,4 +1019,109 @@ test('Express BFF isolates Supabase and Arianet sessions, exposes public provide
   );
 });
 
+test('mapSupabaseRpcError references the active provider for PGRST202 / SCHEMA_MISSING', () => {
+  const ariaErr = mapSupabaseRpcError(
+    404,
+    { code: 'PGRST202', message: 'Could not find the function public.lb_get_workspace' },
+    'arianet'
+  );
+  assert.equal(ariaErr.code, 'SCHEMA_MISSING');
+  assert.match(ariaErr.message, /Arianet/);
+  assert.doesNotMatch(ariaErr.message, /Supabase/);
+
+  const supaErr = mapSupabaseRpcError(
+    404,
+    { code: 'PGRST202', message: 'Could not find the function public.lb_get_workspace' },
+    'supabase'
+  );
+  assert.equal(supaErr.code, 'SCHEMA_MISSING');
+  assert.match(supaErr.message, /Supabase/);
+  assert.doesNotMatch(supaErr.message, /Arianet/);
+});
+
+test('BFF /api/workspace and /api/logs/export send strictly canonical schema.sql keys and filter in memory', async () => {
+  const sampleLogs = [
+    {
+      id: 'b1',
+      message: 'Production release',
+      category_id: '11111111-1111-4111-8111-111111111111',
+      category_name: 'Deploy',
+      category_color: '#3b82f6',
+      tags: [{ id: 't1', name: 'prod', color: '#10b981' }],
+      pinned: true,
+      created_at: '2026-04-10T10:00:00.000Z',
+      updated_at: '2026-04-10T10:00:00.000Z',
+    },
+    {
+      id: 'b2',
+      message: 'Local note',
+      category_id: null,
+      category_name: null,
+      category_color: null,
+      tags: [],
+      pinned: false,
+      created_at: '2026-04-01T10:00:00.000Z',
+      updated_at: '2026-04-01T10:00:00.000Z',
+    },
+  ];
+
+  await withTestServer(
+    (fn, params) => {
+      if (fn === 'lb_get_workspace') {
+        return {
+          categories: [],
+          tags: [],
+          logs: sampleLogs,
+          total_count: sampleLogs.length,
+          page: params.p_page,
+          page_size: params.p_page_size,
+          stats: {
+            total_logs: sampleLogs.length,
+            pinned_logs: 1,
+            total_categories: 1,
+            total_tags: 1,
+            by_category: [],
+            by_tag: [],
+            by_day: [],
+          },
+        };
+      }
+      if (fn === 'lb_export_logs') {
+        return sampleLogs;
+      }
+      return null;
+    },
+    async (baseUrl, calls) => {
+      const headers = {
+        'X-Cloud-Provider': 'arianet',
+        Cookie: 'lb_session_arianet=lbs_arianet_tok',
+      };
+
+      const unfiltered = await fetch(`${baseUrl}/api/workspace?page=2&pageSize=10`, { headers });
+      assert.equal(unfiltered.status, 200);
+      assert.deepEqual(Object.keys(calls[0].params).sort(), ['p_page', 'p_page_size', 'p_token']);
+
+      const filtered = await fetch(
+        `${baseUrl}/api/workspace?page=1&pageSize=10&q=release&categoryId=11111111-1111-4111-8111-111111111111&tags=prod&tagMatchMode=all&dateFrom=2026-04-09&pinnedOnly=true`,
+        { headers }
+      );
+      assert.equal(filtered.status, 200);
+      const filteredBody = (await filtered.json()) as { logs: Array<{ id: string }>; total_count: number };
+      assert.deepEqual(Object.keys(calls[1].params).sort(), ['p_page', 'p_page_size', 'p_token']);
+      assert.equal(filteredBody.total_count, 1);
+      assert.equal(filteredBody.logs[0].id, 'b1');
+
+      const exported = await fetch(`${baseUrl}/api/logs/export?q=release&pinnedOnly=true`, { headers });
+      assert.equal(exported.status, 200);
+      const exportedBody = (await exported.json()) as { logs: Array<{ id: string }> };
+      assert.deepEqual(Object.keys(calls[2].params).sort(), ['p_token']);
+      assert.deepEqual(
+        exportedBody.logs.map((l) => l.id),
+        ['b1']
+      );
+    }
+  );
+});
+
+
 

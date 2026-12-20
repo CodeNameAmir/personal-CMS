@@ -25,6 +25,7 @@ import {
   normalizeCloudProvider,
 } from '../utils/cloudProvider';
 import {
+  filterAndSortLogs,
   MAX_IMPORT_BYTES,
   MAX_IMPORT_RECORDS,
   parseImportCSV,
@@ -954,6 +955,19 @@ export interface WorkspaceSnapshot {
   stats: LogStats;
 }
 
+const WORKSPACE_FILTER_PAGE_SIZE = 500;
+const MAX_WORKSPACE_FILTER_PAGES = 10;
+
+function hasActiveLogFilters(filters: LogFilters): boolean {
+  return Boolean(
+    filters.q.trim() ||
+      filters.categoryId ||
+      filters.selectedTags.length > 0 ||
+      filters.dateFrom ||
+      filters.pinnedOnly
+  );
+}
+
 export async function fetchWorkspace(query: WorkspaceQuery): Promise<WorkspaceSnapshot> {
   const cfg = await fetchConfig();
   if (cfg.bffEnabled) {
@@ -970,17 +984,57 @@ export async function fetchWorkspace(query: WorkspaceQuery): Promise<WorkspaceSn
     return callBff<WorkspaceSnapshot>(`/api/workspace?${params.toString()}`);
   }
 
-  return callStaticRpc<WorkspaceSnapshot>('lb_get_workspace', {
-    p_token: requireStaticToken(),
-    p_page: query.page,
-    p_page_size: query.pageSize,
-    p_q: query.q,
-    p_category_id: query.categoryId || null,
-    p_tags: query.selectedTags,
-    p_tag_match_mode: query.tagMatchMode,
-    p_date_from: query.dateFrom || null,
-    p_pinned_only: query.pinnedOnly,
+  const token = requireStaticToken();
+  const page = Math.max(1, Math.trunc(query.page) || 1);
+  const pageSize = Math.max(1, Math.min(500, Math.trunc(query.pageSize) || 20));
+
+  if (!hasActiveLogFilters(query)) {
+    return callStaticRpc<WorkspaceSnapshot>('lb_get_workspace', {
+      p_token: token,
+      p_page: page,
+      p_page_size: pageSize,
+    });
+  }
+
+  const first = await callStaticRpc<WorkspaceSnapshot>('lb_get_workspace', {
+    p_token: token,
+    p_page: 1,
+    p_page_size: WORKSPACE_FILTER_PAGE_SIZE,
   });
+
+  const collectedLogs: LogEntry[] = Array.isArray(first.logs) ? [...first.logs] : [];
+  const totalAvailable = typeof first.total_count === 'number' ? first.total_count : collectedLogs.length;
+
+  let nextPage = 2;
+  let lastBatchLength = collectedLogs.length;
+  while (
+    collectedLogs.length < totalAvailable &&
+    lastBatchLength >= WORKSPACE_FILTER_PAGE_SIZE &&
+    nextPage <= MAX_WORKSPACE_FILTER_PAGES
+  ) {
+    const nextSnapshot = await callStaticRpc<WorkspaceSnapshot>('lb_get_workspace', {
+      p_token: token,
+      p_page: nextPage,
+      p_page_size: WORKSPACE_FILTER_PAGE_SIZE,
+    });
+    const batch = Array.isArray(nextSnapshot.logs) ? nextSnapshot.logs : [];
+    lastBatchLength = batch.length;
+    if (batch.length === 0) break;
+    collectedLogs.push(...batch);
+    nextPage += 1;
+  }
+
+  const filtered = filterAndSortLogs(collectedLogs, query);
+  const offset = (page - 1) * pageSize;
+  const sliced = filtered.slice(offset, offset + pageSize);
+
+  return {
+    ...first,
+    logs: sliced,
+    total_count: filtered.length,
+    page,
+    page_size: pageSize,
+  };
 }
 
 /* ---------------- API Tokens & Webhook ---------------- */
@@ -1313,15 +1367,11 @@ export async function downloadExportLogs(
     const res = await callBff<{ logs: LogEntry[] }>(`/api/logs/export?${params.toString()}`);
     logs = res.logs || [];
   } else {
-    logs = await callStaticRpc<LogEntry[]>('lb_export_logs', {
+    const rawLogs = await callStaticRpc<LogEntry[]>('lb_export_logs', {
       p_token: requireStaticToken(),
-      p_q: filters.q,
-      p_category_id: filters.categoryId || null,
-      p_tags: filters.selectedTags,
-      p_tag_match_mode: filters.tagMatchMode,
-      p_date_from: filters.dateFrom || null,
-      p_pinned_only: filters.pinnedOnly,
     });
+    const list = Array.isArray(rawLogs) ? rawLogs : [];
+    logs = hasActiveLogFilters(filters) ? filterAndSortLogs(list, filters) : list;
   }
 
   const content = format === 'csv' ? serializeLogsToCSV(logs) : serializeLogsToJSON(logs, categories);

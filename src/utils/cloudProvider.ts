@@ -31,6 +31,15 @@ export function getProviderStorageLabelKey(
     : 'supabasePostgresLabel';
 }
 
+export function getProviderSchemaHintKeys(provider: CloudProviderId): {
+  title: 'supabaseSqlHintTitle' | 'arianetSqlHintTitle';
+  desc: 'supabaseSqlHintDesc' | 'arianetSqlHintDesc';
+} {
+  return normalizeCloudProvider(provider) === 'arianet'
+    ? { title: 'arianetSqlHintTitle', desc: 'arianetSqlHintDesc' }
+    : { title: 'supabaseSqlHintTitle', desc: 'supabaseSqlHintDesc' };
+}
+
 export function getProviderProfile(config: AppConfig, provider: CloudProviderId): CloudProfileConfig {
   const normalized = normalizeCloudProvider(provider);
   return config.providers[normalized];

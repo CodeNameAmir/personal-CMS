@@ -111,10 +111,12 @@ const SAFE_VALIDATION_MESSAGES = [
 
 export function mapSupabaseRpcError(
   status: number,
-  body: { message?: string; code?: string } | null
+  body: { message?: string; code?: string } | null,
+  provider: CloudProviderId = 'supabase'
 ): BffError {
   const msg = typeof body?.message === 'string' ? body.message : '';
   const code = typeof body?.code === 'string' ? body.code : '';
+  const providerName = normalizeCloudProvider(provider) === 'arianet' ? 'Arianet' : 'Supabase';
 
   if (msg.includes('RATE_LIMITED:')) {
     const clean = msg.replace(/^.*RATE_LIMITED:\s*/i, '').trim() || 'Too many requests. Please try again later.';
@@ -157,7 +159,7 @@ export function mapSupabaseRpcError(
     msg.includes('does not exist')
   ) {
     return new BffError(
-      'Supabase database schema is not initialized or migrated yet. Run the SQL schema/migration in your Supabase SQL Editor.',
+      `${providerName} database schema is not initialized or migrated yet. Run the SQL schema/migration in your ${providerName} SQL Editor.`,
       400,
       'SCHEMA_MISSING'
     );
@@ -229,7 +231,7 @@ export async function callSupabaseRpc<T>(
 
   if (!res.ok) {
     const errObj = data && typeof data === 'object' ? (data as { message?: string; code?: string }) : null;
-    throw mapSupabaseRpcError(res.status, errObj);
+    throw mapSupabaseRpcError(res.status, errObj, provider);
   }
 
   return data as T;

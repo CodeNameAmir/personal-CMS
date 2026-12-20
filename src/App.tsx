@@ -70,6 +70,7 @@ import {
   normalizeAppPathname,
   resolveAuthRoute,
 } from './utils/authRouteGuard';
+import { getProviderSchemaHintKeys } from './utils/cloudProvider';
 import { serializeSelectedLogsToJSON } from './utils/logFormatters';
 
 const EMPTY_FILTERS: LogFilters = {
@@ -941,12 +942,14 @@ export default function App() {
 
         {/* Main Workspace Content */}
         <main className="flex-1 px-[14px] py-[14px] sm:px-6 sm:pt-5 sm:pb-7 max-w-[1480px] w-full mx-auto space-y-4">
-          {supabaseSqlPrompt && (
-            <div className="p-4 rounded-[12px] border border-amber-500/40 bg-amber-500/10 flex flex-wrap items-center justify-between gap-3 text-xs">
-              <div>
-                <span className="font-semibold text-amber-300">{t('supabaseSqlHintTitle')}.</span>{' '}
-                <span className="text-[var(--text-secondary)]">{t('supabaseSqlHintDesc')}</span>
-              </div>
+          {supabaseSqlPrompt && (() => {
+            const schemaHintKeys = getProviderSchemaHintKeys(provider);
+            return (
+              <div className="p-4 rounded-[12px] border border-amber-500/40 bg-amber-500/10 flex flex-wrap items-center justify-between gap-3 text-xs">
+                <div>
+                  <span className="font-semibold text-amber-300">{t(schemaHintKeys.title)}.</span>{' '}
+                  <span className="text-[var(--text-secondary)]">{t(schemaHintKeys.desc)}</span>
+                </div>
               <button
                 type="button"
                 onClick={async () => {
@@ -957,8 +960,9 @@ export default function App() {
               >
                 {t('copySqlSchema')}
               </button>
-            </div>
-          )}
+              </div>
+            );
+          })()}
 
           {activeTab === 'logs' ? (
             <>

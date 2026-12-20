@@ -42,6 +42,7 @@ import type {
 import {
   buildRpcEndpoint,
   getProviderProfile,
+  getProviderSchemaHintKeys,
   getProviderStorageLabelKey,
 } from '../utils/cloudProvider';
 import {
@@ -1687,7 +1688,7 @@ export const AccountModal: React.FC<AccountModalProps> = ({
               <div className="pt-4 border-t border-[var(--border-hairline)] space-y-2">
                 <div className="flex items-center justify-between">
                   <h3 className="text-xs font-semibold text-[var(--text-primary)]">
-                    {t('supabaseSqlHintTitle')}
+                    {t(getProviderSchemaHintKeys(activeProvider).title)}
                   </h3>
                   <button
                     type="button"

@@ -2,20 +2,37 @@ import assert from 'node:assert/strict';
 import test, { beforeEach } from 'node:test';
 import type { AppConfig } from '../types/logbook';
 import {
+  changePassword,
   clearPendingSignupCredentials,
+  createApiToken,
+  createCategory,
+  createLog,
+  createTag,
+  deleteApiToken,
+  deleteCategory,
+  deleteLog,
+  deleteTag,
+  downloadExportLogs,
   fetchWorkspace,
   getActiveCloudProvider,
   getPendingSignupPasswordForEmail,
   getStoredStaticSessionTokenForTest,
   hasPendingSignupCredentials,
+  importLogs,
+  listApiTokens,
   login,
   logout,
   publicSignup,
   resendVerificationOtp,
   resetApiClientForTests,
+  restoreSession,
   sendWebhookLog,
   setActiveCloudProvider,
   setPendingSignupCredentials,
+  togglePinLog,
+  updateCategory,
+  updateLog,
+  updateTag,
   verifyEmailOtp,
 } from './client';
 
@@ -349,3 +366,336 @@ test('Supabase publicSignup non-regression uses Supabase endpoint', async () => 
     mock.restore();
   }
 });
+
+test('lb_get_workspace sends strictly canonical keys and filters logs client-side across pages', async () => {
+  setActiveCloudProvider('arianet');
+  sessionStorageMock.setItem('logbook_static_session_token_arianet', 'lbs_aria_tok');
+
+  const sampleLogs = [
+    {
+      id: 'log-1',
+      message: 'Deploy API v2 to production',
+      category_id: 'cat-deploy',
+      category_name: 'Deploy',
+      category_color: '#3b82f6',
+      tags: [
+        { id: 't1', name: 'prod', color: '#10b981' },
+        { id: 't2', name: 'api', color: '#6366f1' },
+      ],
+      pinned: true,
+      created_at: '2026-04-10T10:00:00.000Z',
+      updated_at: '2026-04-10T10:00:00.000Z',
+    },
+    {
+      id: 'log-2',
+      message: 'Staging smoke test',
+      category_id: 'cat-qa',
+      category_name: 'QA',
+      category_color: '#f59e0b',
+      tags: [{ id: 't3', name: 'staging', color: '#64748b' }],
+      pinned: false,
+      created_at: '2026-04-08T10:00:00.000Z',
+      updated_at: '2026-04-08T10:00:00.000Z',
+    },
+    {
+      id: 'log-3',
+      message: 'Deploy worker hotfix',
+      category_id: 'cat-deploy',
+      category_name: 'Deploy',
+      category_color: '#3b82f6',
+      tags: [{ id: 't1', name: 'prod', color: '#10b981' }],
+      pinned: false,
+      created_at: '2026-04-05T10:00:00.000Z',
+      updated_at: '2026-04-05T10:00:00.000Z',
+    },
+  ];
+
+  const mock = mockFetchSequence((call) => {
+    if (call.url.endsWith('/rest/v1/rpc/lb_get_workspace')) {
+      return {
+        body: {
+          categories: [],
+          tags: [],
+          logs: sampleLogs,
+          total_count: sampleLogs.length,
+          page: call.body.p_page,
+          page_size: call.body.p_page_size,
+          stats: {
+            total_logs: sampleLogs.length,
+            pinned_logs: 1,
+            total_categories: 2,
+            total_tags: 3,
+            by_category: [],
+            by_tag: [],
+            by_day: [],
+          },
+        },
+      };
+    }
+    return { status: 404, body: { message: `Unexpected ${call.url}` } };
+  });
+
+  try {
+    // 1. Unfiltered fetch sends strictly p_token, p_page, p_page_size
+    await fetchWorkspace({ ...EMPTY_QUERY, page: 2, pageSize: 15 });
+    const unfilteredCall = mock.calls[0];
+    assert.deepEqual(Object.keys(unfilteredCall.body).sort(), ['p_page', 'p_page_size', 'p_token']);
+    assert.deepEqual(unfilteredCall.body, {
+      p_token: 'lbs_aria_tok',
+      p_page: 2,
+      p_page_size: 15,
+    });
+
+    // 2. Filtered fetch sends strictly p_token, p_page, p_page_size (never p_q, p_category_id, etc.)
+    const filteredRes = await fetchWorkspace({
+      q: 'deploy',
+      categoryId: 'cat-deploy',
+      selectedTags: ['prod', 'api'],
+      tagMatchMode: 'all',
+      dateFrom: '2026-04-09',
+      pinnedOnly: true,
+      page: 1,
+      pageSize: 10,
+    });
+    const filteredCall = mock.calls[1];
+    assert.deepEqual(Object.keys(filteredCall.body).sort(), ['p_page', 'p_page_size', 'p_token']);
+    assert.deepEqual(filteredCall.body, {
+      p_token: 'lbs_aria_tok',
+      p_page: 1,
+      p_page_size: 500,
+    });
+    assert.equal(filteredRes.total_count, 1);
+    assert.equal(filteredRes.logs[0].id, 'log-1');
+
+    // 3. 'any' tag match mode works cleanly
+    const anyTagRes = await fetchWorkspace({
+      ...EMPTY_QUERY,
+      selectedTags: ['prod', 'staging'],
+      tagMatchMode: 'any',
+      page: 1,
+      pageSize: 2,
+    });
+    assert.equal(anyTagRes.total_count, 3);
+    assert.deepEqual(
+      anyTagRes.logs.map((l) => l.id),
+      ['log-1', 'log-2']
+    );
+  } finally {
+    mock.restore();
+  }
+});
+
+test('all canonical lb_* RPC calls send exact supabase/schema.sql parameter keys', async () => {
+  setActiveCloudProvider('arianet');
+
+  const captured: Record<string, string[]> = {};
+  let capturedDownloadBlob: Blob | null = null;
+  const origDocument = (globalThis as Record<string, unknown>).document;
+  const origCreateObjectURL = URL.createObjectURL;
+  const origRevokeObjectURL = URL.revokeObjectURL;
+
+  (globalThis as Record<string, unknown>).document = {
+    createElement: () => ({
+      href: '',
+      download: '',
+      click: () => {},
+      remove: () => {},
+    }),
+    body: {
+      appendChild: () => {},
+      removeChild: () => {},
+    },
+  };
+  URL.createObjectURL = (obj: Blob | MediaSource) => {
+    capturedDownloadBlob = obj as Blob;
+    return 'blob:test';
+  };
+  URL.revokeObjectURL = () => {};
+
+  const mock = mockFetchSequence((call) => {
+    const fn = call.url.split('/rest/v1/rpc/')[1];
+    if (fn) {
+      captured[fn] = Object.keys(call.body).sort();
+    }
+    if (fn === 'lb_login') {
+      return {
+        body: {
+          token: 'lbs_canonical_tok',
+          user: { id: 'u1', username: 'alice', must_change_password: false },
+        },
+      };
+    }
+    if (fn === 'lb_change_password') {
+      return {
+        body: {
+          ok: true,
+          token: 'lbs_canonical_tok_2',
+          user: { id: 'u1', username: 'alice', must_change_password: false },
+        },
+      };
+    }
+    if (fn === 'lb_export_logs') {
+      return {
+        body: [
+          {
+            id: 'exp-1',
+            message: 'Keep pinned',
+            category_id: null,
+            category_name: null,
+            category_color: null,
+            tags: [{ id: 't1', name: 'ops', color: '#3b82f6' }],
+            pinned: true,
+            created_at: '2026-04-10T10:00:00.000Z',
+            updated_at: '2026-04-10T10:00:00.000Z',
+          },
+          {
+            id: 'exp-2',
+            message: 'Skip unpinned',
+            category_id: null,
+            category_name: null,
+            category_color: null,
+            tags: [],
+            pinned: false,
+            created_at: '2026-04-09T10:00:00.000Z',
+            updated_at: '2026-04-09T10:00:00.000Z',
+          },
+        ],
+      };
+    }
+    if (fn === 'lb_me') {
+      return { body: { id: 'u1', username: 'alice', must_change_password: false } };
+    }
+    if (fn === 'lb_verify_email') {
+      return { body: { ok: true, verified: true, code: 'EMAIL_VERIFIED', message: 'OK' } };
+    }
+    if (fn === 'lb_list_api_tokens') {
+      return { body: [] };
+    }
+    if (fn === 'lb_import_logs') {
+      return { body: { imported: 1, skipped: 0, failed: 0, errors: [] } };
+    }
+    return { body: { ok: true } };
+  });
+
+  try {
+    await login({ username: 'alice', password: 'pw1' });
+    await verifyEmailOtp({ email: 'alice@example.com', code: '123456' });
+    await restoreSession('arianet');
+    await changePassword('pw1', 'pw2');
+    await createCategory('Work', '#3b82f6');
+    await updateCategory('cat-1', 'Work 2', '#10b981');
+    await deleteCategory('cat-1');
+    await createTag('prod', '#22c55e');
+    await updateTag('tag-1', 'production', '#16a34a');
+    await deleteTag('tag-1');
+    await createLog({ message: 'Hello', category_id: 'cat-1', tags: ['prod'], pinned: true });
+    await updateLog('log-1', { message: 'Hello updated', category_id: null, tags: ['prod'], pinned: false });
+    await togglePinLog('log-1');
+    await deleteLog('log-1');
+    await importLogs('json', {
+      content: JSON.stringify([{ message: 'Imported log', category: 'Work', tags: ['prod'], pinned: false }]),
+    });
+    await downloadExportLogs('json', [], {
+      q: 'pinned',
+      categoryId: '',
+      selectedTags: ['ops'],
+      tagMatchMode: 'all',
+      dateFrom: '',
+      pinnedOnly: true,
+    });
+    await listApiTokens();
+    await createApiToken('CLI');
+    await deleteApiToken('tok-1');
+    await logout('arianet');
+
+    const expectedSignatures: Record<string, string[]> = {
+      lb_login: ['p_password', 'p_username'],
+      lb_verify_email: ['p_code', 'p_email'],
+      lb_me: ['p_token'],
+      lb_logout: ['p_token'],
+      lb_change_password: ['p_current_password', 'p_new_password', 'p_token'],
+      lb_create_category: ['p_color', 'p_name', 'p_token'],
+      lb_update_category: ['p_color', 'p_id', 'p_name', 'p_token'],
+      lb_delete_category: ['p_id', 'p_token'],
+      lb_create_or_get_tag: ['p_color', 'p_name', 'p_token'],
+      lb_update_tag: ['p_color', 'p_id', 'p_name', 'p_token'],
+      lb_delete_tag: ['p_id', 'p_token'],
+      lb_create_log: ['p_category_id', 'p_created_at', 'p_message', 'p_pinned', 'p_tags', 'p_token'],
+      lb_update_log: [
+        'p_category_id',
+        'p_clear_category',
+        'p_id',
+        'p_message',
+        'p_pinned',
+        'p_tags',
+        'p_token',
+      ],
+      lb_toggle_pin: ['p_id', 'p_token'],
+      lb_delete_log: ['p_id', 'p_token'],
+      lb_import_logs: ['p_records', 'p_token'],
+      lb_export_logs: ['p_token'],
+      lb_list_api_tokens: ['p_token'],
+      lb_create_api_token: ['p_name', 'p_token'],
+      lb_delete_api_token: ['p_id', 'p_token'],
+    };
+
+    for (const [fn, expectedKeys] of Object.entries(expectedSignatures)) {
+      assert.deepEqual(captured[fn], expectedKeys, `Mismatch for ${fn}`);
+    }
+
+    assert.ok(capturedDownloadBlob);
+    const exportedJson = JSON.parse(await (capturedDownloadBlob as Blob).text()) as {
+      logs: Array<{ id: string }>;
+    };
+    assert.deepEqual(
+      exportedJson.logs.map((l) => l.id),
+      ['exp-1']
+    );
+  } finally {
+    (globalThis as Record<string, unknown>).document = origDocument;
+    URL.createObjectURL = origCreateObjectURL;
+    URL.revokeObjectURL = origRevokeObjectURL;
+    mock.restore();
+  }
+});
+
+test('PGRST202 schema error message references the active provider (Arianet vs Supabase)', async () => {
+  const mock = mockFetchSequence(() => ({
+    status: 404,
+    body: {
+      code: 'PGRST202',
+      message: 'Could not find the function public.lb_get_workspace in the schema cache',
+    },
+  }));
+
+  try {
+    setActiveCloudProvider('arianet');
+    sessionStorageMock.setItem('logbook_static_session_token_arianet', 'lbs_aria');
+    await assert.rejects(
+      () => fetchWorkspace(EMPTY_QUERY),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.equal((err as { code?: string }).code, 'SCHEMA_MISSING');
+        assert.match(err.message, /Arianet/);
+        assert.doesNotMatch(err.message, /Supabase/);
+        return true;
+      }
+    );
+
+    setActiveCloudProvider('supabase');
+    sessionStorageMock.setItem('logbook_static_session_token_supabase', 'lbs_supa');
+    await assert.rejects(
+      () => fetchWorkspace(EMPTY_QUERY),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.equal((err as { code?: string }).code, 'SCHEMA_MISSING');
+        assert.match(err.message, /Supabase/);
+        assert.doesNotMatch(err.message, /Arianet/);
+        return true;
+      }
+    );
+  } finally {
+    mock.restore();
+  }
+});
+

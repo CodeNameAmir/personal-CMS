@@ -38,6 +38,8 @@ import {
   normalizeCloudProvider,
   type CloudProviderId,
 } from './server/supabaseProxy';
+import type { LogEntry, LogFilters } from './src/types/logbook';
+import { filterAndSortLogs } from './src/utils/logFormatters';
 
 dotenv.config();
 dotenv.config({ path: '.env.local', override: true });
@@ -396,23 +398,87 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
       }
       const pinnedOnly = req.query.pinnedOnly === 'true';
 
-      const data = await rpc(
+      const filters: LogFilters = {
+        q,
+        categoryId: categoryIdRaw,
+        selectedTags,
+        tagMatchMode,
+        dateFrom: dateFromRaw,
+        pinnedOnly,
+      };
+      const hasFilters = Boolean(
+        filters.q.trim() ||
+          filters.categoryId ||
+          filters.selectedTags.length > 0 ||
+          filters.dateFrom ||
+          filters.pinnedOnly
+      );
+
+      if (!hasFilters) {
+        const data = await rpc(
+          'lb_get_workspace',
+          {
+            p_token: token,
+            p_page: page,
+            p_page_size: pageSize,
+          },
+          { provider }
+        );
+        res.json(data);
+        return;
+      }
+
+      const WORKSPACE_FILTER_PAGE_SIZE = 500;
+      const MAX_WORKSPACE_FILTER_PAGES = 10;
+      const first = (await rpc(
         'lb_get_workspace',
         {
           p_token: token,
-          p_page: page,
-          p_page_size: pageSize,
-          p_q: q,
-          p_category_id: categoryIdRaw || null,
-          p_tags: selectedTags,
-          p_tag_match_mode: tagMatchMode,
-          p_date_from: dateFromRaw || null,
-          p_pinned_only: pinnedOnly,
+          p_page: 1,
+          p_page_size: WORKSPACE_FILTER_PAGE_SIZE,
         },
         { provider }
-      );
+      )) as Record<string, unknown> | null;
 
-      res.json(data);
+      const collectedLogs: LogEntry[] =
+        first && Array.isArray(first.logs) ? [...(first.logs as LogEntry[])] : [];
+      const totalAvailable =
+        first && typeof first.total_count === 'number' ? first.total_count : collectedLogs.length;
+
+      let nextPage = 2;
+      let lastBatchLength = collectedLogs.length;
+      while (
+        collectedLogs.length < totalAvailable &&
+        lastBatchLength >= WORKSPACE_FILTER_PAGE_SIZE &&
+        nextPage <= MAX_WORKSPACE_FILTER_PAGES
+      ) {
+        const nextSnapshot = (await rpc(
+          'lb_get_workspace',
+          {
+            p_token: token,
+            p_page: nextPage,
+            p_page_size: WORKSPACE_FILTER_PAGE_SIZE,
+          },
+          { provider }
+        )) as { logs?: LogEntry[] } | null;
+        const batch = nextSnapshot && Array.isArray(nextSnapshot.logs) ? nextSnapshot.logs : [];
+        lastBatchLength = batch.length;
+        if (batch.length === 0) break;
+        collectedLogs.push(...batch);
+        nextPage += 1;
+      }
+
+      const filtered = filterAndSortLogs(collectedLogs, filters);
+      const offset = (page - 1) * pageSize;
+      const sliced = filtered.slice(offset, offset + pageSize);
+
+      res.json({
+        ...(first || {}),
+        logs: sliced,
+        total_count: filtered.length,
+        page,
+        page_size: pageSize,
+      });
     } catch (err) {
       next(err);
     }
@@ -445,19 +511,31 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
       }
       const pinnedOnly = req.query.pinnedOnly === 'true';
 
-      const logs = await rpc(
+      const filters: LogFilters = {
+        q,
+        categoryId: categoryIdRaw,
+        selectedTags,
+        tagMatchMode,
+        dateFrom: dateFromRaw,
+        pinnedOnly,
+      };
+      const hasFilters = Boolean(
+        filters.q.trim() ||
+          filters.categoryId ||
+          filters.selectedTags.length > 0 ||
+          filters.dateFrom ||
+          filters.pinnedOnly
+      );
+
+      const rawLogs = await rpc(
         'lb_export_logs',
         {
           p_token: token,
-          p_q: q,
-          p_category_id: categoryIdRaw || null,
-          p_tags: selectedTags,
-          p_tag_match_mode: tagMatchMode,
-          p_date_from: dateFromRaw || null,
-          p_pinned_only: pinnedOnly,
         },
         { provider }
       );
+      const list = Array.isArray(rawLogs) ? (rawLogs as LogEntry[]) : [];
+      const logs = hasFilters ? filterAndSortLogs(list, filters) : list;
 
       res.json({ logs });
     } catch (err) {
