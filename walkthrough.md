@@ -1,76 +1,51 @@
 # Security Summary
 
-**Reviewed Files**: 22
-**Issues Resolved**: 11
+**Reviewed Files**: 25
+**Issues Resolved**: 3
 
 ### Issues Resolved
 | Area | File | Line | What Was Happening | Impact | Status | How It Was Fixed |
 |---|---|---|---|---|---|---|
-| Reverse Proxy & Header Spoofing | `server/security.ts` & `server.ts` | 45, 918 | Express `trust proxy` defaulted to `1`, allowing unproxied deployments to trust attacker-supplied `X-Forwarded-For`, `X-Forwarded-Proto`, and `X-Forwarded-Host` headers. | High | Fixed | Changed `validateTrustProxy` / `parseTrustProxy` default to `false`, rejected `"true"`, validated hop/preset/IP-CIDR entries, and gated `X-Forwarded-*` checks behind `isProxyTrusted(req)`. |
-| Public Signup Anti-Abuse & Flood Protection | `server.ts`, `server/security.ts`, `supabase/migrations/0002_deep_security_hardening.sql` | 151, 366, 260 | Express BFF lacked configurable per-IP/global signup controls and static mode relied only on per-username limits, enabling arbitrary-username registration and bcrypt/DB exhaustion. | High | Fixed | Kept public signup enabled while adding configurable IP, username, and global burst caps in Express (`SIGNUP_RATE_LIMIT_*`) plus DB-level global burst/daily limits and probabilistic stale rate-limit cleanup in `lb_signup`. |
-| Unbounded In-Memory Rate Limiter Store | `server/security.ts` | 408 | `SlidingWindowRateLimiter` only evicted expired windows when full; active distributed key floods could exceed `maxEntries` and grow memory without bound. | High | Fixed | Rebuilt `SlidingWindowRateLimiter` as a strict memory-bounded LRU `Map` (`store.size <= maxEntries` invariant) with bounded expired-entry sweep followed by oldest-key LRU eviction. |
-| PostgreSQL Schema Creation & Function `search_path` | `supabase/migrations/0002_deep_security_hardening.sql` & `supabase/schema.sql` | 14, 145 | `CREATE` privilege on `schema public` was not explicitly revoked from `PUBLIC`/`anon`/`authenticated`, and function `search_path` lacked `pg_catalog` first. | Medium | Fixed | Added `REVOKE CREATE ON SCHEMA public FROM PUBLIC, anon, authenticated` and pinned `search_path = pg_catalog, public` (or `pg_catalog, public, extensions`) across all helper and RPC functions. |
-| Non-Empty Category Deletion Foreign Key Defect | `supabase/migrations/0002_deep_security_hardening.sql` & `supabase/schema.sql` | 35, 420 | Composite tenant foreign key `logs_user_category_fkey` had `NO ACTION` on delete, blocking deletion of any category containing logs. | Medium | Fixed | Added `ON DELETE SET NULL (category_id)` on PG 15+ and explicit per-user log `category_id = null` cleanup inside `lb_delete_category` for PG 14/15+ compatibility. |
-| Type Coercion, Content-Type & Bulk Input Validation | `server.ts` & `src/utils/logFormatters.ts` | 144, 542, 582 | Mutating endpoints accepted non-JSON `Content-Type` and non-object JSON payloads, coerced `"false"` via `Boolean("false")`, allowed stray `category_id` in non-category bulk requests, and silently fell back on invalid import `pinned`/`created_at`. | Medium | Fixed | Added `requireJsonContentType` (`415`), `requireBodyObject` (`400`), `parseStrictBoolean`, bulk field validation, and strict per-row boolean/timestamp validation in both `server.ts` and `logFormatters.ts`. |
-| Import RPC Transaction Abort & Tag Upsert Race | `supabase/migrations/0002_deep_security_hardening.sql` & `supabase/schema.sql` | 450, 505 | Non-array `tags`, non-boolean `pinned`, or malformed `created_at` aborted the entire `lb_import_logs` batch, and concurrent tag creation lacked `ON CONFLICT`. | Medium | Fixed | Added safe `jsonb_typeof` guards and per-row `created_at` exception handling in `lb_import_logs`, plus `ON CONFLICT (user_id, name) DO UPDATE` in `lb_create_or_get_tag` and `lb_bulk_logs_action`. |
-| Production Start Script & CI Lockfile Mismatch | `package.json` & `.github/workflows/deploy.yml` | 8, 25 | `npm start` failed with `ERR_MODULE_NOT_FOUND` under Node ESM, and GitHub Actions ran `npm ci` without `package-lock.json` and without test/lint/audit gates. | Medium | Fixed | Bundled `server.ts` into `dist-server/server.mjs` via `esbuild`, updated `npm start`, switched CI to `bun install --frozen-lockfile`, and added `lint`, `test`, and `bun audit` before deploy. |
-| Static Hosting Security Headers | `public/_headers` & `deploy/nginx-security.conf` | 1 | Static builds lacked documented security headers (`CSP`, `X-Content-Type-Options`, `Referrer-Policy`, `Permissions-Policy`) for Cloudflare/Netlify/Nginx hosts. | Low | Fixed | Added `public/_headers` (copied into `dist/`), `deploy/nginx-security.conf`, and `Permissions-Policy` in `server.ts`. |
-| Unused Template Assets Bundled into Build Output | `public/assets/aistudio/*` | — | Unreferenced template/HTML/markdown files in `public/assets/aistudio/` were copied into `dist/assets/aistudio/`. | Low | Fixed | Deleted the unused `public/assets/aistudio/` files so only application assets ship in `dist/`. |
-| GitHub Actions Action Version Tags | `.github/workflows/deploy.yml` | 23 | GitHub Actions steps use floating major tags (`@v4`, `@v5`, `@v2`, `@v3`) instead of immutable commit SHAs. | Low | Needs Follow-Up | Offline environment prevented resolving upstream SHA hashes; pin action references to full commit SHAs after pushing. |
+| Email Verification Contract (`ALREADY_VERIFIED`) | `src/api/client.ts`, `src/components/AuthScreen.tsx` | 406, 411 | `handleVerifySubmit` only treated `result.ok === true` as completed and did not explicitly handle `ALREADY_VERIFIED` (which can arrive with `ok: false` or `ok: true`). | Medium | Fixed | Added explicit `EMAIL_VERIFIED` / `ALREADY_VERIFIED` typing and handled `ALREADY_VERIFIED` before the generic failure branch, clearing the RAM-only signup password immediately and guiding the user to `/login`. |
+| Documentation Personal Domain & Outdated Security Claims | `README.md`, `docs/SELF_HOSTING.md` | 1 | `README.md` hardcoded a real custom domain, referenced disabled-signup-only docs that conflicted with `public-auth` OTP signup, omitted Turnstile hostname requirements, and inaccurately claimed static session tokens were never written to `sessionStorage`. | Low | Fixed | Rewrote `README.md` and added `docs/SELF_HOSTING.md` using clean placeholders, accurate `public-auth` / `lb_verify_email` / `lb_login` docs, Turnstile hostname requirements, and accurate storage documentation. |
+| Leftover Unreferenced Prototype Assets & Conflicting SQL Migrations | `public/assets/aistudio/*`, `supabase/migrations/*`, `supabase/tests/*` | — | Unreferenced `index_4e5819e1.html` (containing legacy `innerHTML` calls) and `image_66bb6e0d.png` were copied into `dist/`, and `supabase/migrations/0005_disable_public_signup.sql` conflicted with the `public-auth` / `lb_verify_email` flow. | Low | Fixed | Deleted `index_4e5819e1.html`, `image_66bb6e0d.png`, `supabase/migrations/*`, and `supabase/tests/*`. Kept `logo_7d3f232b.png` (used by `index.html`) and `supabase/schema.sql` (raw-imported by `src/api/supabaseSchema.ts` for the Copy SQL Schema button). |
+| CI Turnstile Build Variable | `.github/workflows/deploy.yml` | 48 | `.github/workflows/deploy.yml` omits `VITE_TURNSTILE_SITE_KEY` and relies on `DEFAULT_TURNSTILE_SITE_KEY`. | Low | Needs Follow-Up | Optionally pass `VITE_TURNSTILE_SITE_KEY` from repository secrets in CI. |
 
 ### Safeguards Verified
 | Area | File | How It's Protected |
 |---|---|---|
-| Session Storage & Cookies | `server/security.ts`, `src/api/client.ts` | BFF sessions use `HttpOnly` cookies (`SameSite=None; Secure; Partitioned` over trusted HTTPS, `SameSite=Lax` over HTTP); static fallback keeps tokens strictly in memory. |
-| CSRF & CORS Controls | `server/security.ts`, `server.ts` | Cookie-authenticated mutating requests verify `Origin`/`Referer` against an explicit allowlist or trusted `Host` plus `X-Requested-With: XMLHttpRequest`; strict CORS never uses `*`. |
-| Row-Level Security & Private Helpers | `supabase/schema.sql`, `supabase/migrations/0002_deep_security_hardening.sql` | Direct table access is denied to `anon`/`authenticated`/`PUBLIC` via RLS `deny_direct_access` and `REVOKE ALL`; internal `SECURITY DEFINER` helpers revoke `EXECUTE` from `PUBLIC`, `anon`, and `authenticated`. |
-| Password & Token Cryptography | `supabase/schema.sql` | Passwords use SHA-256 pre-hashed bcrypt (`v2:`, cost 12, 12–128 chars); session (`lbs_`) and webhook (`lbk_`) tokens are stored only as SHA-256 hashes. |
-| CSV Spreadsheet Injection | `src/utils/logFormatters.ts` | Formula prefixes (`=`, `+`, `-`, `@`, `\t`, `\r`, including after leading whitespace) are prefixed with `'` during CSV export. |
-| Error Sanitization | `server.ts`, `server/supabaseProxy.ts` | Internal SQL/stack errors map to generic `Internal server error.` (`500 INTERNAL_ERROR`) responses without leaking internal table or schema names. |
+| Signup & Resend OTP (`public-auth`) | `src/api/client.ts` | Calls `POST <SUPABASE_URL>/functions/v1/public-auth` with `apikey` header only (no JWT), sending `{ action: "signup" | "resend_otp", ..., turnstile_token }`. |
+| Email Verification (`lb_verify_email`) | `src/api/client.ts`, `src/components/AuthScreen.tsx`, `server.ts` | Calls `POST /rest/v1/rpc/lb_verify_email` with `{ p_email, p_code }` (via `/api/auth/verify-email` in BFF mode) and handles `EMAIL_VERIFIED`, `ALREADY_VERIFIED`, `INVALID_OTP`, `OTP_EXPIRED`, and `OTP_LOCKED`. |
+| Login & `EMAIL_NOT_VERIFIED` | `src/api/client.ts`, `src/components/AuthScreen.tsx`, `server/supabaseProxy.ts` | Calls `lb_login` with `{ p_username, p_password }` (accepting username or email up to 254 chars) and maps `EMAIL_NOT_VERIFIED` to HTTP `403`, guiding the user to `/verify-email`. |
+| RAM-Only Password Handling | `src/api/client.ts`, `src/components/AuthScreen.tsx` | Transient signup password lives strictly in JS module memory (`pendingSignupCredentials`), never in `localStorage`, `sessionStorage`, `IndexedDB`, or cookies, and is cleared on auto-login completion/failure, `ALREADY_VERIFIED`, email change, view switch, logout, or unmount. |
+| No Direct Table Access | `src/`, `server/`, `server.ts` | Zero `.from(...)` or `/rest/v1/<table>` calls; all database operations go through `lb_*` RPCs (`/rest/v1/rpc/lb_*`). |
+| Server Secret Boundaries | `src/`, `server/supabaseProxy.ts`, `.env.example` | Zero `RESEND_API_KEY` or `TURNSTILE_SECRET_KEY` references anywhere in the repo; `SUPABASE_SERVICE_ROLE_KEY` / `SUPABASE_SECRET_KEY` appear only in server-side BFF code and `.env.example`, never in browser builds. |
+| Client Session Storage | `src/api/client.ts`, `server/security.ts` | BFF mode uses `HttpOnly` cookies (`SameSite=None; Secure; Partitioned` over trusted HTTPS). Static mode stores the `lbs_...` session token (not a password) in `window.sessionStorage`, and `localStorage` holds only UI preferences (`logbook_theme`, `logbook_lang`, `logbook_sidebar_collapsed`). |
+| XSS & Injection Controls | `src/`, `src/utils/logFormatters.ts` | Zero unsafe `innerHTML` with user-controlled data (the only `innerHTML` in `src/` is clearing `containerRef.current.innerHTML = ''` in `TurnstileWidget.tsx` before Cloudflare renders). CSV export neutralizes formula prefixes, and colors validate against `#RRGGBB`. |
+| Dependency Audit | `bun.lock` | `bun audit --audit-level=high` reported 0 vulnerabilities across 235 packages. |
 
 ## PoC Verification
 
-### Unverified Reverse Proxy Header Spoofing
+### `ALREADY_VERIFIED` Response Handling & RAM Password Clearing
+
 #### Summary
 | Field | Value |
 |---|---|
-| Issue Type | Trusted Proxy Default & Header Spoofing |
-| Impact | High |
-| Affected File | `server/security.ts:45`, `server.ts:918` |
-| Test Scenario | `POST /api/auth/login` with spoofed `X-Forwarded-Proto: https`, `X-Forwarded-Host: attacker.example`, `Origin: https://attacker.example`, and `X-Forwarded-For` IP rotation on `POST /api/auth/signup`. |
-
-#### How It Was Fixed
-Defaulted `TRUST_PROXY` parsing (`validateTrustProxy` / `parseTrustProxy`) to `false`, rejected `"true"`, and gated both `isHttpsRequest` and `isOriginAllowed` behind explicit Express `trust proxy` configuration (`isProxyTrusted(req)`).
-
-#### Step-by-Step Trace
-| Step | What Happens in the Code | Outcome |
-|---|---|---|
-| 1 | Request with spoofed `X-Forwarded-*` headers arrives at default `createApp()`. | `app.get('trust proxy')` is `false`. |
-| 2 | `isOriginAllowed()` checks `isProxyTrusted(req)` (`server/security.ts:281`). | `X-Forwarded-Host` is ignored; `Origin` does not match `Host` and returns `403 FORBIDDEN_ORIGIN`. |
-| 3 | Without foreign `Origin`, `buildSessionCookieAttributes()` calls `isHttpsRequest(req)` (`server/security.ts:187`). | `X-Forwarded-Proto` is ignored over plain HTTP; cookie omits `Secure`. |
-| 4 | Rotated `X-Forwarded-For` headers hit `/api/auth/signup`. | `getClientIp(req)` uses actual socket IP; HTTP `429` triggers after the configured IP cap (`SIGNUP_RATE_LIMIT_IP_MAX`). |
-
-#### Conclusion
-**Fix Verified** — Automated integration tests confirm spoofed `X-Forwarded-Proto`, `X-Forwarded-Host`, and `X-Forwarded-For` headers are ignored unless a trusted proxy is explicitly configured.
-
-### Strict Boolean Coercion & Per-Row Import Resilience
-#### Summary
-| Field | Value |
-|---|---|
-| Issue Type | Improper Input Type Coercion & Batch Abort |
+| Issue Type | Auth Contract Handling & Transient Credential Hygiene |
 | Impact | Medium |
-| Affected File | `server.ts:542,665,736,869`, `supabase/migrations/0002_deep_security_hardening.sql:505` |
-| Test Scenario | `POST /api/logs` and `POST /api/webhook` with `{"message":"hello","pinned":"false"}`; `parseImportJSON` and `lb_import_logs` with `pinned: "maybe"` and `created_at: "not-a-date"`. |
+| Affected File | `src/components/AuthScreen.tsx:411`, `src/api/client.ts:406` |
+| Test Scenario | Backend returns `{ ok: false, verified: true, code: "ALREADY_VERIFIED", message: "Email is already verified." }` or `{ ok: true, verified: true, code: "ALREADY_VERIFIED", message: "..." }` while a signup password is held in JS memory. |
 
 #### How It Was Fixed
-Replaced truthy `Boolean(...)` coercion with `parseStrictBoolean` in `server.ts`, added strict boolean/timestamp error reporting in `src/utils/logFormatters.ts`, and added `jsonb_typeof` and exception-guarded `timestamptz` parsing inside `lb_import_logs`.
+Added an explicit `result.code === 'ALREADY_VERIFIED'` check before the generic `!result.ok` branch in `handleVerifySubmit` that immediately clears `pendingSignupCredentials` and navigates to `/login` with the email prefilled and an informational message.
 
 #### Step-by-Step Trace
 | Step | What Happens in the Code | Outcome |
 |---|---|---|
-| 1 | `POST /api/logs` receives `{"message":"hello","pinned":"false"}`. | Passes `requireJsonContentType` and `requireBodyObject`. |
-| 2 | `parseStrictBoolean(body.pinned, false)` inspects `typeof value === 'boolean'` (`server/security.ts:112`). | Returns `{ ok: false }` instead of coercing `"false"` to `true`. |
-| 3 | Route throws `BffError('Pinned field must be a boolean.', 400, 'VALIDATION_ERROR')`. | Client receives HTTP `400`; valid import rows succeed while bad rows increment `failed`. |
+| 1 | User submits 6-digit OTP on `/verify-email` | Calls `verifyEmailOtp({ email, code })` -> `lb_verify_email` |
+| 2 | Response returns `code: "ALREADY_VERIFIED"` (with `ok: false` or `ok: true`) | Enters `if (result.code === 'ALREADY_VERIFIED')` at `src/components/AuthScreen.tsx:411` |
+| 3 | `clearPendingSignupCredentials()` executes | In-memory password is set to `null` immediately |
+| 4 | `switchView('login', { preservePendingPassword: false, prefillEmail: normalizedEmail, ... })` runs | User is routed to `/login` with email prefilled and no silent auto-login attempted |
 
 #### Conclusion
-**Fix Verified** — Automated server and formatter tests confirm `"false"` is rejected with HTTP `400` and malformed import rows fail cleanly per row.
+**Fix Verified** - Automated BFF tests confirm `ALREADY_VERIFIED`, `OTP_EXPIRED`, `OTP_LOCKED`, and `EMAIL_VERIFIED` pass through `/api/auth/verify-email`, and the frontend clears transient RAM credentials and routes `ALREADY_VERIFIED` cleanly to `/login`.

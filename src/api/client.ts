@@ -403,7 +403,13 @@ export interface ResendOtpResult {
 export interface VerifyEmailResult {
   ok: boolean;
   verified?: boolean;
-  code?: 'INVALID_OTP' | 'OTP_EXPIRED' | 'OTP_LOCKED' | string;
+  code?:
+    | 'EMAIL_VERIFIED'
+    | 'ALREADY_VERIFIED'
+    | 'INVALID_OTP'
+    | 'OTP_EXPIRED'
+    | 'OTP_LOCKED'
+    | string;
   message: string;
 }
 

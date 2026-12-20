@@ -833,9 +833,18 @@ test('EMAIL_NOT_VERIFIED maps to HTTP 403 and public config/CSP permit Turnstile
       }
       if (fn === 'lb_verify_email') {
         if (params.p_code === '123456') {
-          return { ok: true, verified: true, message: 'Email verified.' };
+          return { ok: true, verified: true, code: 'EMAIL_VERIFIED', message: 'Email verified.' };
         }
-        return { ok: false, code: 'INVALID_OTP', message: 'Invalid verification code.' };
+        if (params.p_code === '111111') {
+          return { ok: false, verified: true, code: 'ALREADY_VERIFIED', message: 'Email is already verified.' };
+        }
+        if (params.p_code === '222222') {
+          return { ok: false, verified: false, code: 'OTP_EXPIRED', message: 'Verification code expired.' };
+        }
+        if (params.p_code === '333333') {
+          return { ok: false, verified: false, code: 'OTP_LOCKED', message: 'Too many attempts.' };
+        }
+        return { ok: false, verified: false, code: 'INVALID_OTP', message: 'Invalid verification code.' };
       }
       return null;
     },
@@ -887,8 +896,27 @@ test('EMAIL_NOT_VERIFIED maps to HTTP 403 and public config/CSP permit Turnstile
       assert.deepEqual(await verifyOkRes.json(), {
         ok: true,
         verified: true,
+        code: 'EMAIL_VERIFIED',
         message: 'Email verified.',
       });
+
+      for (const [code, expectedCode] of [
+        ['111111', 'ALREADY_VERIFIED'],
+        ['222222', 'OTP_EXPIRED'],
+        ['333333', 'OTP_LOCKED'],
+      ] as const) {
+        const res = await fetch(`${baseUrl}/api/auth/verify-email`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: JSON.stringify({ email: 'alice@example.com', code }),
+        });
+        assert.equal(res.status, 200);
+        const body = await res.json();
+        assert.equal(body.code, expectedCode);
+      }
     }
   );
 });

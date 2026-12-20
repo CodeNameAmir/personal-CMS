@@ -1,217 +1,127 @@
 # Logbook
 
-A fast, bilingual (**English LTR** & **Persian RTL**) structured log manager built with React, Vite, Tailwind CSS, Express, and **Supabase PostgreSQL**. Supports both a hardened **Express Backend-for-Frontend (BFF)** runtime and static deployment to **ArvanCloud Object Storage** and **GitHub Pages** (`log.codenameamir.ir`).
+A bilingual (**English LTR** and **Persian RTL**) structured log manager and personal CMS built with React, Vite, Tailwind CSS, TypeScript, and **Supabase (PostgreSQL)**. It supports both **static SPA hosting** and an optional **Express Backend-for-Frontend (BFF)** runtime (`server.ts`).
 
 ---
 
-## Features
+## Overview & Architecture
 
-- **Dual-Mode Security Architecture**:
-  - **Express BFF Mode (`server.ts`)**: Stores sessions in `HttpOnly` cookies (`SameSite`, `Secure` over HTTPS), enforces CSRF protection (`Origin`/`Referer` verification + `X-Requested-With`), memory-bounded LRU rate limiting (with configurable IP/username/global signup protections), `Content-Type: application/json` enforcement, Helmet CSP/Permissions-Policy security headers, strict CORS, and bounded request payloads.
-  - **Static Hosting Fallback**: Deployable as a static SPA to ArvanCloud Object Storage and GitHub Pages without exposing `localStorage` session tokens (keeps session tokens strictly in memory when no BFF is present) while relying on Supabase RLS-locked tables, hardened `SECURITY DEFINER` RPCs, and `public/_headers` / `deploy/nginx-security.conf` security headers.
-- **Hardened PostgreSQL / Supabase Layer**:
-  - Row-Level Security (`RLS`) with explicit `deny_direct_access` policies, `REVOKE CREATE ON SCHEMA public`, and `REVOKE ALL` across all tables (`users`, `sessions`, `api_tokens`, `categories`, `tags`, `logs`, `log_tags`, `lb_rate_limits`).
-  - Locked-down `SECURITY DEFINER` functions with pinned `search_path = pg_catalog, public, extensions`, ownership checks, composite tenant foreign keys, SHA-256 session/API token hashing, SHA-256 pre-hashed bcrypt (`v2:`, cost 12) password hashing (6–128 characters, backward-compatible with legacy hashes), and database-backed rate limiting (including global signup flood protection).
-- **Server-Side Pagination & Analytics**: Filtering, search, sorting, pagination (`1..100` per page), and 30-day / category / tag dashboard statistics computed in PostgreSQL.
-- **Categories & Multi-Tagging**: Color-coded (`#RRGGBB` validated) categories and `#tags` with `Any` / `All` match modes and inline creation.
-- **Pinning & Bulk Actions**: Pin critical entries to the top of the feed and perform bulk pin, unpin, category move, tag assignment, or delete operations (capped at 200 items per request).
-- **Collapsible Sidebar**: Collapse the left/right sidebar on desktop into a compact rail to maximize horizontal reading space.
-- **Import & Export**: Import up to 500 records (1 MB max) and export up to 5,000 logs in **JSON** and **CSV** formats with spreadsheet formula-injection protection and strict boolean/timestamp validation.
-- **API Tokens & Webhooks**: Generate `lbk_...` API tokens and ingest automated logs via the Express BFF (`POST /api/webhook`) or directly via Supabase RPC (`POST /rest/v1/rpc/lb_ingest_webhook`).
-- **Bilingual & Multi-Theme**: Instant English (LTR) / Persian (RTL) switching plus Dark (Graphite), Midnight, and Light themes.
+The frontend communicates exclusively with two Supabase surfaces and never queries tables directly:
 
----
+1. **PostgreSQL RPCs (`/rest/v1/rpc/lb_*`)**: All authentication, workspace queries, categories, tags, logs, bulk actions, import/export, API tokens, and webhook ingestion go through hardened `SECURITY DEFINER` RPCs using session tokens (`lbs_...`) or webhook API keys (`lbk_...`).
+2. **`public-auth` Edge Function (`POST /functions/v1/public-auth`)**: Handles public account registration and OTP resending (`verify_jwt = false`, `apikey` header only) with server-side **Cloudflare Turnstile** verification and **Resend** email delivery.
 
-## 1. Supabase Setup
+### Authentication & Verification Flow
 
-1. Create a project in [Supabase](https://supabase.com/).
-2. Open **SQL Editor** in your Supabase Dashboard:
-   - **Fresh installation**: Run the full contents of [`supabase/schema.sql`](supabase/schema.sql).
-   - **Upgrading an existing database**: Run [`supabase/migrations/0001_security_hardening.sql`](supabase/migrations/0001_security_hardening.sql), [`supabase/migrations/0002_deep_security_hardening.sql`](supabase/migrations/0002_deep_security_hardening.sql), [`supabase/migrations/0003_relax_password_min_length.sql`](supabase/migrations/0003_relax_password_min_length.sql), [`supabase/migrations/0004_mandatory_password_change.sql`](supabase/migrations/0004_mandatory_password_change.sql), and [`supabase/migrations/0005_disable_public_signup.sql`](supabase/migrations/0005_disable_public_signup.sql) (preserves existing user data while upgrading schema privileges, constraints, indexes, function `search_path`, import resilience, 6-character minimum passwords, mandatory first-login password change enforcement, and disabling public registration).
-   - *(Optional verification)*: Run [`supabase/tests/security_verification.sql`](supabase/tests/security_verification.sql) against a staging database (wrapped in `BEGIN; ... ROLLBACK;`) to verify privilege lockdown, tenant isolation, and mandatory password-change enforcement.
-3. From **Project Settings → API**, copy:
-   - **Project URL** (`SUPABASE_URL` / `VITE_SUPABASE_URL`)
-   - **Publishable / Anon Key** (`SUPABASE_PUBLISHABLE_KEY` / `VITE_SUPABASE_PUBLISHABLE_KEY`)
-   - *(Optional, server-only)* **Secret / Service Role Key** (`SUPABASE_SECRET_KEY`) for scheduled expired-session & rate-limit cleanup in Express BFF mode.
+- **Sign Up (`/signup`)**: Submits `{ action: "signup", username, email, password, turnstile_token }` to `POST <SUPABASE_URL>/functions/v1/public-auth` with the `apikey` header (no user JWT required). On success (or `409 EMAIL_PENDING_VERIFICATION` / `502 EMAIL_DELIVERY_FAILED`), transitions to `/verify-email`.
+- **Email Verification (`/verify-email`)**: Submits `{ p_email, p_code }` to `POST /rest/v1/rpc/lb_verify_email` (or `POST /api/auth/verify-email` when running the Express BFF) and handles `EMAIL_VERIFIED`, `ALREADY_VERIFIED`, `INVALID_OTP`, `OTP_EXPIRED`, and `OTP_LOCKED`.
+- **Resend OTP**: Submits `{ action: "resend_otp", email, turnstile_token }` to `POST <SUPABASE_URL>/functions/v1/public-auth` with a fresh Cloudflare Turnstile token and a 60-second client cooldown.
+- **Sign In (`/login`)**: Calls `POST /rest/v1/rpc/lb_login` with `{ p_username, p_password }` (supporting either username or email up to 254 characters). If the database responds with `EMAIL_NOT_VERIFIED`, the UI redirects the user to `/verify-email` (prefilling the email when provided) to complete OTP verification or request a new code.
+- **Auto-Login After Verification**: During signup -> OTP verification, the user's password is held strictly in a transient JavaScript memory variable (`pendingSignupCredentials` in `src/api/client.ts`). It is never written to `localStorage`, `sessionStorage`, `IndexedDB`, cookies, or URLs, and is cleared immediately once auto-login finishes, fails, returns `ALREADY_VERIFIED`, the user edits the email field, switches views, signs out, or unmounts the auth screen.
 
-> **Security Note**: Never place `SUPABASE_SECRET_KEY` or `service_role` in `VITE_*` variables or static frontend builds. Only `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY` should be present in static builds.
+### Runtime Modes
 
-### Manual Account Creation (Supabase SQL Editor)
-
-When creating a new user manually in the Supabase **SQL Editor**, hash the temporary password with `public.lb_hash_password(...)` and set `must_change_password = TRUE`. **Never store a temporary password in plaintext.**
-
-Usernames must be lowercase and match `^[a-z0-9][a-z0-9._-]{1,63}$` (2–64 characters).
-
-Insert the user and create their default categories (`General`, `API`, and `Notes`) in a single transaction:
-
-```sql
-BEGIN;
-
-WITH new_user AS (
-    INSERT INTO public.users (
-        username,
-        password_hash,
-        must_change_password
-    )
-    VALUES (
-        'new_username',
-        public.lb_hash_password('temporary_password'),
-        TRUE
-    )
-    RETURNING id
-)
-INSERT INTO public.categories (user_id, name, color)
-SELECT new_user.id, c.name, c.color
-FROM new_user
-CROSS JOIN (
-    VALUES
-        ('General', '#3b82f6'),
-        ('API', '#8b5cf6'),
-        ('Notes', '#10b981')
-) AS c(name, color)
-ON CONFLICT (user_id, name) DO NOTHING;
-
-COMMIT;
-```
-
-Or if inserting the user first and seeding categories separately:
-
-```sql
-INSERT INTO public.users (
-    username,
-    password_hash,
-    must_change_password
-)
-VALUES (
-    'new_username',
-    public.lb_hash_password('temporary_password'),
-    TRUE
-)
-RETURNING id;
-```
-
-Then replace `<USER_ID>` with the returned UUID to add the default categories:
-
-```sql
-INSERT INTO public.categories (user_id, name, color)
-VALUES
-    ('<USER_ID>', 'General', '#3b82f6'),
-    ('<USER_ID>', 'API', '#8b5cf6'),
-    ('<USER_ID>', 'Notes', '#10b981')
-ON CONFLICT (user_id, name) DO NOTHING;
-```
-
-On the user's first login, `lb_login` and `/api/auth/me` report `must_change_password: true`. Both PostgreSQL (`lb_require_active_session`) and the frontend route guard block access to workspace data, logs, categories, tags, exports, and API tokens until the user updates their password (6–128 characters), which atomically hashes the new password, sets `must_change_password = FALSE`, and rotates their session token.
+- **Static SPA Mode**: Deploy `./dist` to any static host (GitHub Pages, Cloudflare Pages, Netlify, Nginx, or S3-compatible object storage). Calls Supabase `lb_*` RPCs directly with the public anon/publishable key. The `lbs_...` session token is stored in `window.sessionStorage` (cleared when the browser tab closes), never in `localStorage`.
+- **Express BFF Mode (`server.ts`)**: Serves `/api/*` in front of Supabase, storing `lbs_...` sessions in `HttpOnly` cookies (`SameSite=None; Secure; Partitioned` on HTTPS, `SameSite=Lax` on local HTTP) with CSRF checks (`Origin`/`Referer` + `X-Requested-With: XMLHttpRequest`), strict CORS, Helmet CSP headers, and bounded LRU rate limiting. Note: the BFF's legacy `/api/auth/signup` endpoint returns `403 SIGNUP_DISABLED`; public signup uses the `public-auth` Edge Function directly.
 
 ---
 
-## 2. Automated Deployment (ArvanCloud Object Storage & GitHub Pages)
+## Configuration
 
-This repository includes:
-- [`public/CNAME`](public/CNAME) configured for `log.codenameamir.ir`
-- [`public/_headers`](public/_headers) for Cloudflare Pages / Netlify-compatible static security headers (`CSP`, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Permissions-Policy`)
-- [`deploy/nginx-security.conf`](deploy/nginx-security.conf) reference configuration for Nginx reverse-proxying (Express BFF) or static SPA serving
-- [`.github/workflows/deploy.yml`](.github/workflows/deploy.yml) (`Deploy to ArvanCloud & GitHub Pages`), which installs dependencies via `bun install --frozen-lockfile`, runs typechecks, unit/security tests, and `bun audit`, builds `./dist`, syncs `./dist` to **ArvanCloud Object Storage**, and deploys to **GitHub Pages** on every push to `main` (or manual `workflow_dispatch`).
+Only public client configuration is used in browser builds. All variables are listed in [`.env.example`](.env.example).
 
-### Configure Repository Secrets
+| Variable | Scope | Where It Is Read | Purpose |
+| --- | --- | --- | --- |
+| `VITE_SUPABASE_URL` | Client build | `src/api/client.ts` | Public Supabase project URL (`https://<your-project>.supabase.co`) |
+| `VITE_SUPABASE_PUBLISHABLE_KEY` | Client build | `src/api/client.ts` | Public Supabase publishable / anon key (`<your-supabase-publishable-or-anon-key>`) |
+| `VITE_SUPABASE_ANON_KEY` | Client build (alias) | `src/api/client.ts` | Fallback alias for `VITE_SUPABASE_PUBLISHABLE_KEY` |
+| `VITE_TURNSTILE_SITE_KEY` | Client build | `src/api/client.ts` | Public Cloudflare Turnstile **site key** (`<your-turnstile-site-key>`) |
+| `SUPABASE_URL` | Server BFF only | `server/supabaseProxy.ts` | Supabase URL for Express BFF (falls back from `VITE_SUPABASE_URL`) |
+| `SUPABASE_PUBLISHABLE_KEY` / `SUPABASE_ANON_KEY` | Server BFF only | `server/supabaseProxy.ts` | Public key for Express BFF RPC calls |
+| `TURNSTILE_SITE_KEY` | Server BFF only | `server.ts` (`/api/config`) | Public Turnstile site key served to the client by `/api/config` |
+| `SUPABASE_SECRET_KEY` / `SUPABASE_SERVICE_ROLE_KEY` | Server BFF only (optional) | `server/supabaseProxy.ts` | Optional scheduled cleanup (`lb_cleanup_expired_sessions`) in Express BFF mode — **never** place in `VITE_*` variables |
 
-Go to **Settings → Secrets and variables → Actions → New repository secret** and add:
+For GitHub Actions deployment, configure `VITE_SUPABASE_URL`, `VITE_SUPABASE_PUBLISHABLE_KEY`, and `VITE_TURNSTILE_SITE_KEY` as repository secrets in `.github/workflows/deploy.yml` (see [`docs/SELF_HOSTING.md`](docs/SELF_HOSTING.md)).
 
-| Secret | Purpose |
-| --- | --- |
-| `VITE_SUPABASE_URL` | Public Supabase project URL (`https://<project-ref>.supabase.co`) |
-| `VITE_SUPABASE_PUBLISHABLE_KEY` | Public Supabase publishable / anon key (`sb_publishable_...`) |
-| `ARVAN_ACCESS_KEY` | ArvanCloud Object Storage S3 access key |
-| `ARVAN_SECRET_KEY` | ArvanCloud Object Storage S3 secret key |
-| `ARVAN_BUCKET_NAME` | Target ArvanCloud Object Storage bucket name |
-| `ARVAN_ENDPOINT` | ArvanCloud S3 endpoint URL (e.g., `https://s3.ir-thr-at1.arvanstorage.ir`) |
-
-### Configure GitHub Pages & ArvanCloud DNS (`log.codenameamir.ir`)
-
-1. In GitHub **Settings → Pages**:
-   - Set **Build and deployment → Source** to **GitHub Actions**.
-   - Verify the custom domain `log.codenameamir.ir` is configured (populated from `CNAME`).
-2. In your **ArvanCloud DNS / CDN** panel for `codenameamir.ir`:
-   - Configure the `CNAME` record (`log` → target host) with SSL mode set to **Full** or **Full Strict** once certificates are active.
-   - Use a short/bypassed CDN cache rule for `/index.html` and `/` while caching hashed `/assets/*` files.
-   - Configure ArvanCloud CDN **Response Header Rules** (since GitHub Pages and plain S3 buckets do not read `_headers`) to inject `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, `Permissions-Policy`, and a strict `Content-Security-Policy` allowing only `'self'` and your Supabase URL in `connect-src`.
-
-> **Deployment Note**: Static deployments (ArvanCloud Object Storage / GitHub Pages) do not have a Node.js server to set `HttpOnly` cookies, so sessions remain strictly in memory (`inMemoryStaticToken`, cleared on page refresh). If you want persistent `HttpOnly` cookie sessions across page reloads, host the Express BFF (`server.ts`) on a Node.js runtime.
+> **Never place server secrets (`SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_SECRET_KEY`, `RESEND_API_KEY`, `TURNSTILE_SECRET_KEY`) in client code, `VITE_*` variables, or static hosting builds.**
 
 ---
 
-## 3. Express BFF Hosting (Recommended for `HttpOnly` Cookie Sessions)
+## Unified Supabase Backend Setup
 
-To run Logbook with `HttpOnly` cookie sessions, CSRF protection, and server-side IP rate limiting:
+This repository is the web client and does not duplicate the full backend Edge Function implementation. Configure your Supabase project using the unified backend setup:
 
-1. Configure server environment variables (see [`.env.example`](.env.example)):
-   - `SUPABASE_URL` and `SUPABASE_PUBLISHABLE_KEY` (and optionally `VITE_SUPABASE_URL` / `VITE_SUPABASE_PUBLISHABLE_KEY`)
-   - `SUPABASE_SECRET_KEY` *(optional, enables 6-hour background cleanup via `lb_cleanup_expired_sessions`)*
-   - `ALLOWED_ORIGINS` *(comma-separated browser origins allowed by CORS/CSRF, e.g. `https://log.codenameamir.ir`)*
-   - `TRUST_PROXY=false` *(secure default when exposed directly; set to `1`, `loopback`, or an explicit proxy IP/CIDR allowlist only behind a trusted reverse proxy such as Nginx or Cloudflare/ArvanCloud CDN; never set `"true"`)*
-   - `COOKIE_SAME_SITE` *(optional override for HTTPS production: `lax`, `strict`, or default `none` with `Partitioned`)*
-   - Signup & auth rate-limit overrides *(all optional with safe defaults)*: `SIGNUP_RATE_LIMIT_IP_MAX` (`10`), `SIGNUP_RATE_LIMIT_IP_WINDOW_SEC` (`900`), `SIGNUP_RATE_LIMIT_USER_MAX` (`5`), `SIGNUP_RATE_LIMIT_USER_WINDOW_SEC` (`900`), `SIGNUP_RATE_LIMIT_GLOBAL_MAX` (`60`), `SIGNUP_RATE_LIMIT_GLOBAL_WINDOW_SEC` (`3600`), `LOGIN_RATE_LIMIT_IP_MAX` (`20`), `LOGIN_RATE_LIMIT_USER_MAX` (`12`), `WEBHOOK_RATE_LIMIT_IP_MAX` (`120`).
-2. Build and start:
+1. **Database schema (`supabase/schema.sql`)**: Apply the unified `supabase/schema.sql` containing the locked-down tables, RLS `deny_direct_access` policies, `lb_*` RPCs (including `lb_verify_email`, email/username `lb_login` with `EMAIL_NOT_VERIFIED`, and OTP state handling), and token/password hashing helpers.
+   - *Note*: The historical `supabase/migrations/` (`0001`–`0005_disable_public_signup.sql`) and `supabase/tests/` snapshots have been removed from this repository because they conflicted with the `public-auth` Edge Function flow. The bundled `supabase/schema.sql` file is kept only because `src/api/supabaseSchema.ts` imports it raw for the in-app **Copy SQL Schema** helper; replace it with the unified backend schema when syncing snapshots.
+2. **Edge Function (`public-auth`)**: Deploy the `public-auth` Supabase Edge Function with **`verify_jwt = false`**, supporting:
+   - `POST /functions/v1/public-auth` with `apikey: <your-anon-or-publishable-key>`
+   - `action: "signup"` (`username`, `email`, `password`, `turnstile_token`)
+   - `action: "resend_otp"` (`email`, `turnstile_token`)
+   - Server-side secrets configured **only in Supabase Edge Function secrets**: `TURNSTILE_SECRET_KEY`, `RESEND_API_KEY`, and `SUPABASE_SERVICE_ROLE_KEY` (plus sender address / app origin settings required by your Edge Function).
+3. **Cloudflare Turnstile**:
+   - Create a Turnstile widget and put its **site key** in `VITE_TURNSTILE_SITE_KEY` (and `TURNSTILE_SITE_KEY` if using the BFF) and its **secret key** in the `public-auth` Edge Function secrets.
+   - **Hostname requirement**: Register `localhost` and your exact deployed domain(s) in the Turnstile widget settings. Accessing the app via a raw LAN IP address (such as `192.168.x.x`) will fail Turnstile verification.
+4. **Resend**: Configure your verified sender domain and store `RESEND_API_KEY` solely in Supabase Edge Function secrets.
+
+---
+
+## Local Development
+
+Install dependencies and configure local environment variables:
 
 ```bash
-bun install --frozen-lockfile
-npm run lint
-npm test
-npm run build
+bun install
+cp .env.example .env
+```
+
+Fill in the public configuration in `.env`:
+
+```env
+VITE_SUPABASE_URL=https://<your-project>.supabase.co
+VITE_SUPABASE_PUBLISHABLE_KEY=<your-supabase-publishable-or-anon-key>
+VITE_TURNSTILE_SITE_KEY=<your-turnstile-site-key>
+```
+
+Start the development server (runs Express + Vite middleware on `http://localhost:3000`):
+
+```bash
+npm run dev
+```
+
+Open `http://localhost:3000` (not a LAN IP like `http://192.168.x.x:3000`) so Cloudflare Turnstile accepts the hostname.
+
+---
+
+## Checks, Tests & Build
+
+```bash
+npm run lint     # TypeScript type-check (tsc --noEmit)
+npm test         # Unit & BFF security test suite
+npm run build    # Builds static client (./dist) and Express server bundle (./dist-server/server.mjs)
+```
+
+For production BFF execution:
+
+```bash
 NODE_ENV=production npm start
 ```
 
 ---
 
-## 4. Webhook Usage
+## Deployment
 
-Generate an `lbk_...` token inside **Settings & Webhooks → API & Webhooks**.
-
-### When running the Express BFF (`POST /api/webhook`)
-
-```bash
-curl -X POST "https://YOUR_HOST/api/webhook" \
-  -H "Authorization: Bearer lbk_YOUR_API_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "message": "Backup completed successfully",
-    "category": "Deployment",
-    "tags": ["prod", "backup"],
-    "pinned": false
-  }'
-```
-
-### When using static hosting (`POST /rest/v1/rpc/lb_ingest_webhook`)
-
-```bash
-curl -X POST "https://<YOUR_PROJECT>.supabase.co/rest/v1/rpc/lb_ingest_webhook" \
-  -H "apikey: <VITE_SUPABASE_PUBLISHABLE_KEY>" \
-  -H "Authorization: Bearer <VITE_SUPABASE_PUBLISHABLE_KEY>" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "p_raw_token": "lbk_YOUR_API_TOKEN",
-    "p_message": "Backup completed successfully",
-    "p_category": "Deployment",
-    "p_tags": ["prod", "backup"],
-    "p_pinned": false
-  }'
-```
+See [`docs/SELF_HOSTING.md`](docs/SELF_HOSTING.md) for complete instructions covering:
+- Static hosting (GitHub Pages, Cloudflare Pages, Netlify, S3-compatible object storage, Nginx)
+- Security headers & Content Security Policy (`public/_headers`, `deploy/nginx-security.conf`)
+- Express BFF hosting with `HttpOnly` cookie sessions
+- Webhook ingestion (`POST /api/webhook` and `POST /rest/v1/rpc/lb_ingest_webhook`)
 
 ---
 
-## 5. Local Development & Testing
+## Security Model Summary
 
-```bash
-bun install
-cp .env.example .env
-# Fill SUPABASE_URL / VITE_SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY / VITE_SUPABASE_PUBLISHABLE_KEY in .env
-npm run dev
-```
-
-Run tests, type checks, and production build:
-
-```bash
-npm test
-npm run lint
-npm run build
-```
+- **Public keys only in client code**: No `SUPABASE_SERVICE_ROLE_KEY`, `RESEND_API_KEY`, or `TURNSTILE_SECRET_KEY` in browser code or static bundles.
+- **Zero direct table access**: No `.from(...)` or `/rest/v1/<table>` queries; every operation runs through `lb_*` RPCs with per-user session token isolation (`lbs_...`).
+- **No plaintext passwords on disk**: Passwords exist only in JS memory during the active signup -> OTP verification -> auto-login flow and are immediately cleared on completion, failure, `ALREADY_VERIFIED`, email edit, navigation, sign-out, or unmount.
+- **Safe rendering & exports**: User log content is rendered as React text nodes (no raw HTML injection sinks), category/tag colors are validated against `#RRGGBB`, and CSV exports neutralize spreadsheet formula prefixes.
+- **Strict CSP & framing headers**: Allows only `'self'`, your Supabase origin, Google Fonts, and `https://challenges.cloudflare.com` for Turnstile.

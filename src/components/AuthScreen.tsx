@@ -408,6 +408,19 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     try {
       const result = await verifyEmailOtp({ email: normalizedEmail, code: cleanedCode });
 
+      if (result.code === 'ALREADY_VERIFIED') {
+        clearPendingSignupCredentials();
+        switchView('login', {
+          preservePendingPassword: false,
+          prefillEmail: normalizedEmail,
+          nextNotice: {
+            kind: 'info',
+            message: result.message || 'This email address is already verified. You can sign in now.',
+          },
+        });
+        return;
+      }
+
       if (!result.ok) {
         if (result.code === 'OTP_LOCKED') {
           setOtpLocked(true);
