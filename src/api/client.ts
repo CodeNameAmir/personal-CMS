@@ -1,8 +1,8 @@
-import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type {
   ApiTokenRecord,
   AppConfig,
   Category,
+  CloudProviderId,
   CreatedApiToken,
   ImportResult,
   LogEntry,
@@ -13,6 +13,18 @@ import type {
   WorkspaceQuery,
 } from '../types/logbook';
 import {
+  buildPublicAuthEndpoint,
+  buildRpcEndpoint,
+  CLOUD_PROVIDER_STORAGE_KEY,
+  DEFAULT_CLOUD_PROVIDER,
+  getMissingConfigMessage,
+  getProviderDisplayName,
+  getProviderProfile,
+  getStaticSessionStorageKey,
+  LEGACY_STATIC_SESSION_STORAGE_KEY,
+  normalizeCloudProvider,
+} from '../utils/cloudProvider';
+import {
   MAX_IMPORT_BYTES,
   MAX_IMPORT_RECORDS,
   parseImportCSV,
@@ -21,23 +33,57 @@ import {
   serializeLogsToJSON,
   serializeSelectedLogsToJSON,
 } from '../utils/logFormatters';
-import { SUPABASE_SETUP_SQL } from './supabaseSchema';
 
 // Clean up any legacy localStorage session artifacts from earlier builds
 try {
-  localStorage.removeItem('logbook_session_token');
-  localStorage.removeItem('logbook_session_user');
+  if (typeof window !== 'undefined' && window.localStorage) {
+    window.localStorage.removeItem('logbook_session_token');
+    window.localStorage.removeItem('logbook_session_user');
+  }
 } catch {
   // ignore storage errors
 }
 
-// Used ONLY when running on static hosting without the Express BFF (never persisted to localStorage)
-const STATIC_SESSION_STORAGE_KEY = 'logbook_static_session_token';
+// One-time migration: move any pre-split shared static session token strictly into the
+// Supabase slot and delete the legacy key so it can never be sent to Arianet.
+function migrateLegacyStaticSessionToken(): void {
+  try {
+    if (typeof window === 'undefined' || !window.sessionStorage) return;
+    const legacy = window.sessionStorage.getItem(LEGACY_STATIC_SESSION_STORAGE_KEY);
+    if (legacy && legacy.trim()) {
+      const supabaseKey = getStaticSessionStorageKey('supabase');
+      if (!window.sessionStorage.getItem(supabaseKey)) {
+        window.sessionStorage.setItem(supabaseKey, legacy);
+      }
+      window.sessionStorage.removeItem(LEGACY_STATIC_SESSION_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
 
-function readStoredStaticToken(): string | null {
+migrateLegacyStaticSessionToken();
+
+function readStoredProvider(): CloudProviderId {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      return normalizeCloudProvider(window.localStorage.getItem(CLOUD_PROVIDER_STORAGE_KEY));
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return DEFAULT_CLOUD_PROVIDER;
+}
+
+let activeCloudProvider: CloudProviderId = readStoredProvider();
+
+// Used ONLY when running on static hosting without the Express BFF (never persisted to localStorage).
+// Strictly isolated per provider so a Supabase token is never sent to Arianet or vice versa.
+function readStoredStaticToken(provider: CloudProviderId): string | null {
   try {
     if (typeof window !== 'undefined' && window.sessionStorage) {
-      const val = window.sessionStorage.getItem(STATIC_SESSION_STORAGE_KEY);
+      const key = getStaticSessionStorageKey(provider);
+      const val = window.sessionStorage.getItem(key);
       return val && val.trim() ? val : null;
     }
   } catch {
@@ -46,16 +92,21 @@ function readStoredStaticToken(): string | null {
   return null;
 }
 
-let inMemoryStaticToken: string | null = readStoredStaticToken();
+const inMemoryStaticTokens: Record<CloudProviderId, string | null> = {
+  supabase: readStoredStaticToken('supabase'),
+  arianet: readStoredStaticToken('arianet'),
+};
 
-function setStaticToken(token: string | null): void {
-  inMemoryStaticToken = token;
+function setStaticToken(token: string | null, provider: CloudProviderId = activeCloudProvider): void {
+  const normalized = normalizeCloudProvider(provider);
+  inMemoryStaticTokens[normalized] = token;
   try {
     if (typeof window !== 'undefined' && window.sessionStorage) {
+      const key = getStaticSessionStorageKey(normalized);
       if (token) {
-        window.sessionStorage.setItem(STATIC_SESSION_STORAGE_KEY, token);
+        window.sessionStorage.setItem(key, token);
       } else {
-        window.sessionStorage.removeItem(STATIC_SESSION_STORAGE_KEY);
+        window.sessionStorage.removeItem(key);
       }
     }
   } catch {
@@ -63,59 +114,138 @@ function setStaticToken(token: string | null): void {
   }
 }
 
-function getStaticToken(): string | null {
-  if (!inMemoryStaticToken) {
-    inMemoryStaticToken = readStoredStaticToken();
+function getStaticToken(provider: CloudProviderId = activeCloudProvider): string | null {
+  const normalized = normalizeCloudProvider(provider);
+  if (!inMemoryStaticTokens[normalized]) {
+    inMemoryStaticTokens[normalized] = readStoredStaticToken(normalized);
   }
-  return inMemoryStaticToken;
+  return inMemoryStaticTokens[normalized];
 }
 
 let unauthorizedHandler: (() => void) | null = null;
 let passwordChangeRequiredHandler: (() => void) | null = null;
 
 let cachedConfig: AppConfig | null = null;
-let cachedClient: SupabaseClient | null = null;
 
-const authBroadcast =
-  typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('logbook_auth_events') : null;
+let authBroadcastInstance: BroadcastChannel | null = null;
+
+function getAuthBroadcast(): BroadcastChannel | null {
+  if (authBroadcastInstance) return authBroadcastInstance;
+  if (
+    typeof window !== 'undefined' &&
+    typeof (window as Window & { BroadcastChannel?: typeof BroadcastChannel }).BroadcastChannel ===
+      'function'
+  ) {
+    authBroadcastInstance = new window.BroadcastChannel('logbook_auth_events');
+    return authBroadcastInstance;
+  }
+  return null;
+}
 
 // Transient in-memory holder for the signup password ONLY (never persisted to storage, cookies, or URLs).
-// Used solely to auto-login immediately after email OTP verification and cleared in finally / view switches / logout.
-let pendingSignupCredentials: { email: string; password: string } | null = null;
+// Bound to the provider used during signup and cleared immediately on provider switch, auto-login finish,
+// failure, ALREADY_VERIFIED, email edit, view switches, logout, or unmount.
+let pendingSignupCredentials: {
+  provider: CloudProviderId;
+  email: string;
+  password: string;
+} | null = null;
 
-export function setPendingSignupCredentials(email: string, password: string): void {
+export function setPendingSignupCredentials(
+  email: string,
+  password: string,
+  provider: CloudProviderId = activeCloudProvider
+): void {
   const normalizedEmail = email.trim().toLowerCase();
   if (!normalizedEmail || !password) {
     pendingSignupCredentials = null;
     return;
   }
-  pendingSignupCredentials = { email: normalizedEmail, password };
+  pendingSignupCredentials = {
+    provider: normalizeCloudProvider(provider),
+    email: normalizedEmail,
+    password,
+  };
 }
 
-export function getPendingSignupPasswordForEmail(email: string): string | null {
+export function getPendingSignupPasswordForEmail(
+  email: string,
+  provider: CloudProviderId = activeCloudProvider
+): string | null {
   if (!pendingSignupCredentials) return null;
   const normalizedEmail = email.trim().toLowerCase();
-  if (!normalizedEmail || pendingSignupCredentials.email !== normalizedEmail) {
+  const normalizedProvider = normalizeCloudProvider(provider);
+  if (
+    !normalizedEmail ||
+    pendingSignupCredentials.provider !== normalizedProvider ||
+    pendingSignupCredentials.email !== normalizedEmail
+  ) {
     return null;
   }
   return pendingSignupCredentials.password;
+}
+
+export function hasPendingSignupCredentials(): boolean {
+  return pendingSignupCredentials !== null;
 }
 
 export function clearPendingSignupCredentials(): void {
   pendingSignupCredentials = null;
 }
 
-export function subscribeAuthEvents(onSignedOut: () => void): () => void {
-  if (!authBroadcast) return () => {};
+export function getActiveCloudProvider(): CloudProviderId {
+  return activeCloudProvider;
+}
+
+export function setActiveCloudProvider(nextProvider: CloudProviderId): CloudProviderId {
+  const normalized = normalizeCloudProvider(nextProvider);
+  // Always wipe transient in-memory credentials on provider switch
+  clearPendingSignupCredentials();
+  activeCloudProvider = normalized;
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(CLOUD_PROVIDER_STORAGE_KEY, normalized);
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return normalized;
+}
+
+export function getStoredStaticSessionTokenForTest(provider: CloudProviderId): string | null {
+  return getStaticToken(provider);
+}
+
+export function resetApiClientForTests(options: { config?: AppConfig | null; provider?: CloudProviderId } = {}): void {
+  clearPendingSignupCredentials();
+  cachedConfig = options.config ?? null;
+  inMemoryStaticTokens.supabase = null;
+  inMemoryStaticTokens.arianet = null;
+  activeCloudProvider = normalizeCloudProvider(options.provider ?? DEFAULT_CLOUD_PROVIDER);
+}
+
+export function subscribeAuthEvents(onSignedOut: (provider: CloudProviderId) => void): () => void {
+  const channel = getAuthBroadcast();
+  if (!channel) return () => {};
   const listener = (ev: MessageEvent) => {
-    if (ev.data === 'logout') {
+    const data = ev.data;
+    if (data === 'logout') {
       clearPendingSignupCredentials();
-      setStaticToken(null);
-      onSignedOut();
+      setStaticToken(null, activeCloudProvider);
+      onSignedOut(activeCloudProvider);
+      return;
+    }
+    if (data && typeof data === 'object' && (data as { type?: string }).type === 'logout') {
+      const targetProvider = normalizeCloudProvider((data as { provider?: unknown }).provider);
+      setStaticToken(null, targetProvider);
+      if (targetProvider === activeCloudProvider) {
+        clearPendingSignupCredentials();
+        onSignedOut(targetProvider);
+      }
     }
   };
-  authBroadcast.addEventListener('message', listener);
-  return () => authBroadcast.removeEventListener('message', listener);
+  channel.addEventListener('message', listener);
+  return () => channel.removeEventListener('message', listener);
 }
 
 export function setUnauthorizedHandler(handler: () => void): void {
@@ -126,15 +256,20 @@ export function setPasswordChangeRequiredHandler(handler: () => void): void {
   passwordChangeRequiredHandler = handler;
 }
 
-function normalizeUserSession(raw: {
-  id: string;
-  username: string;
-  must_change_password?: boolean;
-}): UserSession {
+function normalizeUserSession(
+  raw: {
+    id: string;
+    username: string;
+    must_change_password?: boolean;
+    provider?: CloudProviderId;
+  },
+  provider: CloudProviderId = activeCloudProvider
+): UserSession {
   return {
     id: raw.id,
     username: raw.username,
     must_change_password: Boolean(raw.must_change_password),
+    provider: normalizeCloudProvider(raw.provider ?? provider),
   };
 }
 
@@ -150,22 +285,52 @@ export class ApiError extends Error {
 
 export const DEFAULT_TURNSTILE_SITE_KEY = '0x4AAAAAAG0QV4EkASUoHG5K';
 
+function buildAppConfigFromValues(values: {
+  bffEnabled: boolean;
+  supabaseUrl: string;
+  supabaseAnonKey: string;
+  arianetUrl: string;
+  arianetAnonKey: string;
+  turnstileSiteKey: string;
+}): AppConfig {
+  const supabaseUrl = values.supabaseUrl.trim();
+  const supabaseAnonKey = values.supabaseAnonKey.trim();
+  const arianetUrl = values.arianetUrl.trim();
+  const arianetAnonKey = values.arianetAnonKey.trim();
+  const supabaseConfigured = Boolean(supabaseUrl && supabaseAnonKey);
+  const arianetConfigured = Boolean(arianetUrl && arianetAnonKey);
+
+  return {
+    bffEnabled: values.bffEnabled,
+    supabaseUrl,
+    supabasePublishableKey: supabaseAnonKey,
+    supabaseConfigured,
+    providers: {
+      supabase: {
+        url: supabaseUrl,
+        anonKey: supabaseAnonKey,
+        configured: supabaseConfigured,
+      },
+      arianet: {
+        url: arianetUrl,
+        anonKey: arianetAnonKey,
+        configured: arianetConfigured,
+      },
+    },
+    turnstileSiteKey: (values.turnstileSiteKey || DEFAULT_TURNSTILE_SITE_KEY).trim(),
+  };
+}
+
 function getBuildTimeConfig(): AppConfig {
   const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env || {};
-  const supabaseUrl = (env.VITE_SUPABASE_URL || '').trim();
-  const supabasePublishableKey = (
-    env.VITE_SUPABASE_PUBLISHABLE_KEY ||
-    env.VITE_SUPABASE_ANON_KEY ||
-    ''
-  ).trim();
-  const turnstileSiteKey = (env.VITE_TURNSTILE_SITE_KEY || DEFAULT_TURNSTILE_SITE_KEY).trim();
-  return {
+  return buildAppConfigFromValues({
     bffEnabled: false,
-    supabaseUrl,
-    supabasePublishableKey,
-    supabaseConfigured: Boolean(supabaseUrl && supabasePublishableKey),
-    turnstileSiteKey,
-  };
+    supabaseUrl: env.VITE_SUPABASE_URL || '',
+    supabaseAnonKey: env.VITE_SUPABASE_PUBLISHABLE_KEY || env.VITE_SUPABASE_ANON_KEY || '',
+    arianetUrl: env.VITE_ARIANET_URL || '',
+    arianetAnonKey: env.VITE_ARIANET_ANON_KEY || '',
+    turnstileSiteKey: env.VITE_TURNSTILE_SITE_KEY || DEFAULT_TURNSTILE_SITE_KEY,
+  });
 }
 
 export async function fetchConfig(): Promise<AppConfig> {
@@ -175,26 +340,30 @@ export async function fetchConfig(): Promise<AppConfig> {
     const res = await fetch('/api/config', { credentials: 'include' });
     const contentType = res.headers.get('content-type') || '';
     if (res.ok && contentType.includes('application/json')) {
-      const data = (await res.json()) as Partial<AppConfig>;
-      const buildCfg = getBuildTimeConfig();
-      const url = (data.supabaseUrl || buildCfg.supabaseUrl || '').trim();
-      const key = (data.supabasePublishableKey || buildCfg.supabasePublishableKey || '').trim();
-      const turnstileSiteKey = (
-        data.turnstileSiteKey ||
-        buildCfg.turnstileSiteKey ||
-        DEFAULT_TURNSTILE_SITE_KEY
-      ).trim();
-      cachedConfig = {
-        bffEnabled: data.bffEnabled !== false,
-        supabaseUrl: url,
-        supabasePublishableKey: key,
-        supabaseConfigured: Boolean(url && key),
-        turnstileSiteKey,
+      const data = (await res.json()) as Partial<AppConfig> & {
+        providers?: Partial<Record<CloudProviderId, { url?: string; anonKey?: string; configured?: boolean }>>;
       };
+      const buildCfg = getBuildTimeConfig();
+      const supabaseUrl = data.providers?.supabase?.url || data.supabaseUrl || buildCfg.providers.supabase.url;
+      const supabaseAnonKey =
+        data.providers?.supabase?.anonKey ||
+        data.supabasePublishableKey ||
+        buildCfg.providers.supabase.anonKey;
+      const arianetUrl = data.providers?.arianet?.url || buildCfg.providers.arianet.url;
+      const arianetAnonKey = data.providers?.arianet?.anonKey || buildCfg.providers.arianet.anonKey;
+
+      cachedConfig = buildAppConfigFromValues({
+        bffEnabled: data.bffEnabled !== false,
+        supabaseUrl,
+        supabaseAnonKey,
+        arianetUrl,
+        arianetAnonKey,
+        turnstileSiteKey: data.turnstileSiteKey || buildCfg.turnstileSiteKey || DEFAULT_TURNSTILE_SITE_KEY,
+      });
       return cachedConfig;
     }
   } catch {
-    // Static hosts (GitHub Pages) will not have /api/config
+    // Static hosts (GitHub Pages / ArvanCloud Object Storage) will not have /api/config
   }
 
   cachedConfig = getBuildTimeConfig();
@@ -205,35 +374,22 @@ export function getLoadedConfig(): AppConfig {
   return cachedConfig || getBuildTimeConfig();
 }
 
-export async function fetchSupabaseSchema(): Promise<{ sql: string }> {
-  return { sql: SUPABASE_SETUP_SQL };
+export function isProviderConfigured(config: AppConfig, provider: CloudProviderId = activeCloudProvider): boolean {
+  return getProviderProfile(config, provider).configured;
 }
 
-async function getStaticSupabaseClient(): Promise<{ client: SupabaseClient; config: AppConfig }> {
-  const cfg = await fetchConfig();
-  if (!cfg.supabaseConfigured) {
-    throw new ApiError(
-      'Supabase environment variables (VITE_SUPABASE_URL and VITE_SUPABASE_PUBLISHABLE_KEY) are not configured yet.',
-      503,
-      'SUPABASE_NOT_CONFIGURED'
-    );
-  }
-  if (!cachedClient) {
-    cachedClient = createClient(cfg.supabaseUrl, cfg.supabasePublishableKey, {
-      auth: {
-        persistSession: false,
-        autoRefreshToken: false,
-      },
-    });
-  }
-  return { client: cachedClient, config: cfg };
+export async function fetchSupabaseSchema(): Promise<{ sql: string }> {
+  const { SUPABASE_SETUP_SQL } = await import('./supabaseSchema');
+  return { sql: SUPABASE_SETUP_SQL };
 }
 
 function mapRpcError(
   err: { message?: string; code?: string } | null,
-  options: { triggerUnauthorized?: boolean } = {}
+  options: { triggerUnauthorized?: boolean; provider?: CloudProviderId } = {}
 ): never {
-  const msg = err?.message || 'Supabase request failed';
+  const provider = normalizeCloudProvider(options.provider ?? activeCloudProvider);
+  const providerName = getProviderDisplayName(provider);
+  const msg = err?.message || `${providerName} request failed`;
   const code = err?.code || '';
 
   if (msg.includes('RATE_LIMITED')) {
@@ -245,8 +401,8 @@ function mapRpcError(
 
   if (msg.includes('UNAUTHORIZED:')) {
     const clean = msg.replace(/^.*UNAUTHORIZED:\s*/i, '').trim() || 'Session expired or invalid.';
-    setStaticToken(null);
-    if (options.triggerUnauthorized && unauthorizedHandler) {
+    setStaticToken(null, provider);
+    if (options.triggerUnauthorized && provider === activeCloudProvider && unauthorizedHandler) {
       unauthorizedHandler();
     }
     throw new ApiError(clean, 401, 'UNAUTHORIZED');
@@ -256,7 +412,7 @@ function mapRpcError(
     const clean =
       msg.replace(/^.*PASSWORD_CHANGE_REQUIRED:\s*/i, '').trim() ||
       'Password change is required before accessing this resource.';
-    if (passwordChangeRequiredHandler) {
+    if (provider === activeCloudProvider && passwordChangeRequiredHandler) {
       passwordChangeRequiredHandler();
     }
     throw new ApiError(clean, 403, 'PASSWORD_CHANGE_REQUIRED');
@@ -287,7 +443,7 @@ function mapRpcError(
     (code === '23503' && (msg.includes('_user_id_fkey') || msg.includes('violates foreign key constraint')))
   ) {
     throw new ApiError(
-      'Supabase database schema is not initialized yet. Run supabase/schema.sql in your Supabase SQL Editor.',
+      `${providerName} database schema is not initialized yet. Run supabase/schema.sql in your ${providerName} SQL Editor.`,
       400,
       'SCHEMA_MISSING'
     );
@@ -299,22 +455,74 @@ function mapRpcError(
 async function callStaticRpc<T>(
   fn: string,
   params: Record<string, unknown>,
-  options: { triggerUnauthorized?: boolean } = { triggerUnauthorized: true }
+  options: { triggerUnauthorized?: boolean; provider?: CloudProviderId } = { triggerUnauthorized: true }
 ): Promise<T> {
-  const { client } = await getStaticSupabaseClient();
-  const { data, error } = await client.rpc(fn, params);
-  if (error) {
-    mapRpcError(error, options);
+  const provider = normalizeCloudProvider(options.provider ?? activeCloudProvider);
+  const cfg = await fetchConfig();
+  const profile = getProviderProfile(cfg, provider);
+  if (!profile.configured) {
+    throw new ApiError(
+      getMissingConfigMessage(provider),
+      503,
+      provider === 'arianet' ? 'ARIANET_NOT_CONFIGURED' : 'SUPABASE_NOT_CONFIGURED'
+    );
   }
+
+  const endpoint = buildRpcEndpoint(profile.url, fn);
+  let res: Response;
+  try {
+    res = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        apikey: profile.anonKey,
+        Authorization: `Bearer ${profile.anonKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(params),
+    });
+  } catch {
+    throw new ApiError(
+      `Unable to reach ${getProviderDisplayName(provider)}. Please check your connection and try again.`,
+      502,
+      'NETWORK_ERROR'
+    );
+  }
+
+  const text = await res.text();
+  let data: unknown = null;
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = null;
+    }
+  }
+
+  if (!res.ok) {
+    const errObj =
+      data && typeof data === 'object'
+        ? (data as { message?: string; error?: string; code?: string })
+        : null;
+    mapRpcError(
+      {
+        message: errObj?.message || errObj?.error || res.statusText,
+        code: errObj?.code,
+      },
+      { ...options, provider }
+    );
+  }
+
   return data as T;
 }
 
 async function callBff<T>(
   path: string,
   init: RequestInit = {},
-  options: { triggerUnauthorized?: boolean } = { triggerUnauthorized: true }
+  options: { triggerUnauthorized?: boolean; provider?: CloudProviderId } = { triggerUnauthorized: true }
 ): Promise<T> {
+  const provider = normalizeCloudProvider(options.provider ?? activeCloudProvider);
   const headers = new Headers(init.headers);
+  headers.set('X-Cloud-Provider', provider);
   if (init.method && init.method.toUpperCase() !== 'GET' && init.method.toUpperCase() !== 'HEAD') {
     headers.set('X-Requested-With', 'XMLHttpRequest');
   }
@@ -334,13 +542,13 @@ async function callBff<T>(
     const code = data?.code;
     const message = data?.error || res.statusText || 'Request failed';
     if (res.status === 401) {
-      if (options.triggerUnauthorized && unauthorizedHandler) {
+      if (options.triggerUnauthorized && provider === activeCloudProvider && unauthorizedHandler) {
         unauthorizedHandler();
       }
       throw new ApiError(message, 401, code || 'UNAUTHORIZED');
     }
     if (res.status === 403 && code === 'PASSWORD_CHANGE_REQUIRED') {
-      if (passwordChangeRequiredHandler) {
+      if (provider === activeCloudProvider && passwordChangeRequiredHandler) {
         passwordChangeRequiredHandler();
       }
       throw new ApiError(message, 403, code);
@@ -351,40 +559,45 @@ async function callBff<T>(
   return data as T;
 }
 
-function requireStaticToken(): string {
-  const token = getStaticToken();
+function requireStaticToken(provider: CloudProviderId = activeCloudProvider): string {
+  const normalized = normalizeCloudProvider(provider);
+  const token = getStaticToken(normalized);
   if (!token) {
-    if (unauthorizedHandler) unauthorizedHandler();
+    if (normalized === activeCloudProvider && unauthorizedHandler) unauthorizedHandler();
     throw new ApiError('Missing session token', 401, 'UNAUTHORIZED');
   }
   return token;
 }
 
 /* ---------------- Auth ---------------- */
-export async function login(payload: {
-  username: string;
-  password: string;
-}): Promise<{ user: UserSession }> {
+export async function login(
+  payload: {
+    username: string;
+    password: string;
+  },
+  providerOverride?: CloudProviderId
+): Promise<{ user: UserSession }> {
+  const provider = normalizeCloudProvider(providerOverride ?? activeCloudProvider);
   const cfg = await fetchConfig();
   if (cfg.bffEnabled) {
     const res = await callBff<{ user: UserSession }>(
       '/api/auth/login',
       {
         method: 'POST',
-        body: JSON.stringify(payload),
+        body: JSON.stringify({ ...payload, provider }),
       },
-      { triggerUnauthorized: false }
+      { triggerUnauthorized: false, provider }
     );
-    return { user: normalizeUserSession(res.user) };
+    return { user: normalizeUserSession(res.user, provider) };
   }
 
   const res = await callStaticRpc<{ token: string; user: UserSession }>(
     'lb_login',
     { p_username: payload.username, p_password: payload.password },
-    { triggerUnauthorized: false }
+    { triggerUnauthorized: false, provider }
   );
-  setStaticToken(res.token);
-  return { user: normalizeUserSession(res.user) };
+  setStaticToken(res.token, provider);
+  return { user: normalizeUserSession(res.user, provider) };
 }
 
 export interface PublicSignupResult {
@@ -413,28 +626,33 @@ export interface VerifyEmailResult {
   message: string;
 }
 
-async function callPublicAuthEdgeFunction(payload: Record<string, unknown>): Promise<{
+async function callPublicAuthEdgeFunction(
+  payload: Record<string, unknown>,
+  providerOverride?: CloudProviderId
+): Promise<{
   status: number;
   ok: boolean;
   data: Record<string, unknown> | null;
 }> {
+  const provider = normalizeCloudProvider(providerOverride ?? activeCloudProvider);
   const cfg = await fetchConfig();
-  if (!cfg.supabaseConfigured) {
+  const profile = getProviderProfile(cfg, provider);
+  if (!profile.configured) {
     throw new ApiError(
-      'Supabase environment variables (VITE_SUPABASE_URL and VITE_SUPABASE_PUBLISHABLE_KEY) are not configured yet.',
+      getMissingConfigMessage(provider),
       503,
-      'SUPABASE_NOT_CONFIGURED'
+      provider === 'arianet' ? 'ARIANET_NOT_CONFIGURED' : 'SUPABASE_NOT_CONFIGURED'
     );
   }
 
-  const endpoint = `${cfg.supabaseUrl.replace(/\/+$/, '')}/functions/v1/public-auth`;
+  const endpoint = buildPublicAuthEndpoint(profile.url);
   let res: Response;
   try {
     res = await fetch(endpoint, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        apikey: cfg.supabasePublishableKey,
+        apikey: profile.anonKey,
       },
       body: JSON.stringify(payload),
     });
@@ -628,52 +846,68 @@ export async function verifyEmailOtp(payload: {
   };
 }
 
-export async function restoreSession(): Promise<UserSession | null> {
+export async function restoreSession(providerOverride?: CloudProviderId): Promise<UserSession | null> {
+  const provider = normalizeCloudProvider(providerOverride ?? activeCloudProvider);
   const cfg = await fetchConfig();
+  const profile = getProviderProfile(cfg, provider);
+  if (!profile.configured) return null;
+
   if (cfg.bffEnabled) {
-    if (!cfg.supabaseConfigured) return null;
     try {
-      const res = await callBff<{ user: UserSession }>('/api/auth/me', {}, { triggerUnauthorized: false });
-      return normalizeUserSession(res.user);
+      const res = await callBff<{ user: UserSession }>(
+        '/api/auth/me',
+        {},
+        { triggerUnauthorized: false, provider }
+      );
+      return normalizeUserSession(res.user, provider);
     } catch {
       return null;
     }
   }
 
-  const staticToken = getStaticToken();
+  const staticToken = getStaticToken(provider);
   if (!staticToken) return null;
   try {
     const res = await callStaticRpc<UserSession>(
       'lb_me',
       { p_token: staticToken },
-      { triggerUnauthorized: false }
+      { triggerUnauthorized: false, provider }
     );
-    return normalizeUserSession(res);
+    return normalizeUserSession(res, provider);
   } catch {
-    setStaticToken(null);
+    setStaticToken(null, provider);
     return null;
   }
 }
 
-export async function logout(): Promise<void> {
+export async function logout(providerOverride?: CloudProviderId): Promise<void> {
+  const provider = normalizeCloudProvider(providerOverride ?? activeCloudProvider);
   clearPendingSignupCredentials();
   const cfg = await fetchConfig();
-  authBroadcast?.postMessage('logout');
+  getAuthBroadcast()?.postMessage({ type: 'logout', provider });
 
   if (cfg.bffEnabled) {
     try {
-      await callBff<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }, { triggerUnauthorized: false });
+      await callBff<{ ok: boolean }>(
+        '/api/auth/logout',
+        { method: 'POST' },
+        { triggerUnauthorized: false, provider }
+      );
     } catch {
       // ignore errors during sign out
     }
     return;
   }
 
-  const token = getStaticToken();
-  setStaticToken(null);
+  const token = getStaticToken(provider);
+  setStaticToken(null, provider);
   if (!token) return;
   try {
-    await callStaticRpc<boolean>('lb_logout', { p_token: token }, { triggerUnauthorized: false });
+    await callStaticRpc<boolean>(
+      'lb_logout',
+      { p_token: token },
+      { triggerUnauthorized: false, provider }
+    );
   } catch {
     // ignore errors during sign out
   }
@@ -813,15 +1047,17 @@ export async function sendWebhookLog(
     );
   }
 
-  if (!cfg.supabaseConfigured) {
-    throw new ApiError('Supabase is not configured.', 503);
+  const provider = activeCloudProvider;
+  const profile = getProviderProfile(cfg, provider);
+  if (!profile.configured) {
+    throw new ApiError(getMissingConfigMessage(provider), 503);
   }
 
-  const res = await fetch(`${cfg.supabaseUrl.replace(/\/+$/, '')}/rest/v1/rpc/lb_ingest_webhook`, {
+  const res = await fetch(buildRpcEndpoint(profile.url, 'lb_ingest_webhook'), {
     method: 'POST',
     headers: {
-      apikey: cfg.supabasePublishableKey,
-      Authorization: `Bearer ${cfg.supabasePublishableKey}`,
+      apikey: profile.anonKey,
+      Authorization: `Bearer ${profile.anonKey}`,
       'Content-Type': 'application/json',
     },
     body: JSON.stringify({

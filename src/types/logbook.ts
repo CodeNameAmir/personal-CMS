@@ -94,10 +94,19 @@ export interface ImportResult {
   previewRecords?: ImportRecordPreview[];
 }
 
+export type CloudProviderId = 'supabase' | 'arianet';
+
+export interface CloudProfileConfig {
+  url: string;
+  anonKey: string;
+  configured: boolean;
+}
+
 export interface UserSession {
   id: string;
   username: string;
   must_change_password: boolean;
+  provider?: CloudProviderId;
 }
 
 export interface AppConfig {
@@ -105,6 +114,7 @@ export interface AppConfig {
   supabaseUrl: string;
   supabasePublishableKey: string;
   supabaseConfigured: boolean;
+  providers: Record<CloudProviderId, CloudProfileConfig>;
   turnstileSiteKey: string;
 }
 

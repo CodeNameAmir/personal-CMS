@@ -30,7 +30,14 @@ import {
   validatePassword,
   type RateLimitStore,
 } from './server/security';
-import { BffError, callSupabaseRpc, getSupabaseServerConfig } from './server/supabaseProxy';
+import {
+  BffError,
+  callSupabaseRpc,
+  getProviderServerConfig,
+  getSupabaseServerConfig,
+  normalizeCloudProvider,
+  type CloudProviderId,
+} from './server/supabaseProxy';
 
 dotenv.config();
 dotenv.config({ path: '.env.local', override: true });
@@ -39,6 +46,17 @@ export interface CreateAppOptions {
   rpcCaller?: typeof callSupabaseRpc;
   rateLimiter?: RateLimitStore;
   trustProxy?: string;
+}
+
+function getRequestProvider(req: Request): CloudProviderId {
+  const headerVal = req.headers['x-cloud-provider'];
+  if (typeof headerVal === 'string' && headerVal.trim()) {
+    return normalizeCloudProvider(headerVal.trim().toLowerCase());
+  }
+  if (isPlainObject(req.body) && typeof req.body.provider === 'string') {
+    return normalizeCloudProvider(req.body.provider.trim().toLowerCase());
+  }
+  return 'supabase';
 }
 
 function parseTagsArray(input: unknown): string[] | null {
@@ -60,12 +78,13 @@ function requireBodyObject(req: Request): Record<string, unknown> {
   return req.body;
 }
 
-function requireSessionFromCookie(req: Request): string {
-  const token = getSessionCookie(req);
+function requireSessionFromCookie(req: Request): { token: string; provider: CloudProviderId } {
+  const provider = getRequestProvider(req);
+  const token = getSessionCookie(req, provider);
   if (!token) {
     throw new BffError('Missing session cookie', 401, 'UNAUTHORIZED');
   }
-  return token;
+  return { token, provider };
 }
 
 export function createApiRouter(options: CreateAppOptions = {}): express.Router {
@@ -105,7 +124,10 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
       res.setHeader('Access-Control-Allow-Credentials', 'true');
       res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PATCH,DELETE,OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type,X-Requested-With,Authorization,X-API-Key');
+      res.setHeader(
+        'Access-Control-Allow-Headers',
+        'Content-Type,X-Requested-With,Authorization,X-API-Key,X-Cloud-Provider'
+      );
     }
     if (req.method === 'OPTIONS') {
       res.status(204).end();
@@ -131,7 +153,8 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
 
   // Public runtime configuration (NEVER exposes secret/service_role keys)
   router.get('/config', (_req, res) => {
-    const cfg = getSupabaseServerConfig();
+    const supabaseCfg = getProviderServerConfig('supabase');
+    const arianetCfg = getProviderServerConfig('arianet');
     const turnstileSiteKey = (
       process.env.VITE_TURNSTILE_SITE_KEY ||
       process.env.TURNSTILE_SITE_KEY ||
@@ -139,9 +162,21 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
     ).trim();
     res.json({
       bffEnabled: true,
-      supabaseUrl: cfg.supabaseUrl,
-      supabasePublishableKey: cfg.supabasePublishableKey,
-      supabaseConfigured: cfg.supabaseConfigured,
+      supabaseUrl: supabaseCfg.url,
+      supabasePublishableKey: supabaseCfg.anonKey,
+      supabaseConfigured: supabaseCfg.configured,
+      providers: {
+        supabase: {
+          url: supabaseCfg.url,
+          anonKey: supabaseCfg.anonKey,
+          configured: supabaseCfg.configured,
+        },
+        arianet: {
+          url: arianetCfg.url,
+          anonKey: arianetCfg.anonKey,
+          configured: arianetCfg.configured,
+        },
+      },
       turnstileSiteKey,
     });
   });
@@ -159,10 +194,11 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
       const limits = getRateLimitConfig();
       const ip = getClientIp(req);
       const body = requireBodyObject(req);
+      const provider = getRequestProvider(req);
       const username = normalizeUsername(body.username);
 
       if (!(await enforceLimit(res, 'login_ip', ip, limits.loginIpMax, 15 * 60_000))) return;
-      if (!(await enforceLimit(res, 'login_user', username || 'empty', limits.loginUserMax, 15 * 60_000))) return;
+      if (!(await enforceLimit(res, 'login_user', `${provider}:${username || 'empty'}`, limits.loginUserMax, 15 * 60_000))) return;
 
       const password = body.password;
       if (
@@ -179,17 +215,22 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
       const result = await rpc<{
         token: string;
         user: { id: string; username: string; must_change_password?: boolean };
-      }>('lb_login', {
-        p_username: username,
-        p_password: password,
-      });
+      }>(
+        'lb_login',
+        {
+          p_username: username,
+          p_password: password,
+        },
+        { provider }
+      );
 
-      setSessionCookie(res, req, result.token);
+      setSessionCookie(res, req, result.token, provider);
       res.json({
         user: {
           id: result.user.id,
           username: result.user.username,
           must_change_password: Boolean(result.user.must_change_password),
+          provider,
         },
       });
     } catch (err) {
@@ -201,11 +242,12 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
     try {
       const ip = getClientIp(req);
       const body = requireBodyObject(req);
+      const provider = getRequestProvider(req);
       const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
       const code = typeof body.code === 'string' ? body.code.trim() : '';
 
       if (!(await enforceLimit(res, 'verify_email_ip', ip, 20, 15 * 60_000))) return;
-      if (!(await enforceLimit(res, 'verify_email_addr', email || 'empty', 12, 15 * 60_000))) return;
+      if (!(await enforceLimit(res, 'verify_email_addr', `${provider}:${email || 'empty'}`, 12, 15 * 60_000))) return;
 
       if (!email || email.length > 254 || !email.includes('@') || !/^\d{6}$/.test(code)) {
         throw new BffError('Please enter a valid email address and 6-digit verification code.', 400, 'VALIDATION_ERROR');
@@ -216,10 +258,14 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
         verified?: boolean;
         code?: string;
         message?: string;
-      }>('lb_verify_email', {
-        p_email: email,
-        p_code: code,
-      });
+      }>(
+        'lb_verify_email',
+        {
+          p_email: email,
+          p_code: code,
+        },
+        { provider }
+      );
 
       res.json(result);
     } catch (err) {
@@ -228,32 +274,37 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
   });
 
   router.get('/auth/me', async (req, res, next) => {
+    const provider = getRequestProvider(req);
     try {
-      const token = requireSessionFromCookie(req);
-      const user = await rpc<{ id: string; username: string; must_change_password?: boolean }>('lb_me', {
-        p_token: token,
-      });
+      const { token } = requireSessionFromCookie(req);
+      const user = await rpc<{ id: string; username: string; must_change_password?: boolean }>(
+        'lb_me',
+        { p_token: token },
+        { provider }
+      );
       res.json({
         user: {
           id: user.id,
           username: user.username,
           must_change_password: Boolean(user.must_change_password),
+          provider,
         },
       });
     } catch (err) {
       if (err instanceof BffError && err.status === 401) {
-        clearSessionCookie(res, req);
+        clearSessionCookie(res, req, provider);
       }
       next(err);
     }
   });
 
   router.post('/auth/logout', async (req, res) => {
-    const token = getSessionCookie(req);
-    clearSessionCookie(res, req);
+    const provider = getRequestProvider(req);
+    const token = getSessionCookie(req, provider);
+    clearSessionCookie(res, req, provider);
     if (token) {
       try {
-        await rpc<boolean>('lb_logout', { p_token: token });
+        await rpc<boolean>('lb_logout', { p_token: token }, { provider });
       } catch {
         // Ignore upstream errors on logout after clearing cookie
       }
@@ -263,7 +314,7 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
 
   router.post('/auth/change-password', requireJsonContentType, async (req, res, next) => {
     try {
-      const token = requireSessionFromCookie(req);
+      const { token, provider } = requireSessionFromCookie(req);
       const ip = getClientIp(req);
       if (!(await enforceLimit(res, 'change_pw', ip, 10, 15 * 60_000))) return;
 
@@ -282,14 +333,18 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
         ok: boolean;
         token?: string;
         user?: { id: string; username: string; must_change_password?: boolean };
-      }>('lb_change_password', {
-        p_token: token,
-        p_current_password: currentPassword,
-        p_new_password: newPassword,
-      });
+      }>(
+        'lb_change_password',
+        {
+          p_token: token,
+          p_current_password: currentPassword,
+          p_new_password: newPassword,
+        },
+        { provider }
+      );
 
       if (result?.token) {
-        setSessionCookie(res, req, result.token);
+        setSessionCookie(res, req, result.token, provider);
       }
       res.json({
         ok: true,
@@ -299,6 +354,7 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
                 id: result.user.id,
                 username: result.user.username,
                 must_change_password: Boolean(result.user.must_change_password),
+                provider,
               },
             }
           : {}),
@@ -311,7 +367,7 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
   /* ---------------- Workspace, Pagination & Export ---------------- */
   router.get('/workspace', async (req, res, next) => {
     try {
-      const token = requireSessionFromCookie(req);
+      const { token, provider } = requireSessionFromCookie(req);
       const pageRaw = Number(req.query.page ?? 1);
       const pageSizeRaw = Number(req.query.pageSize ?? 20);
       const page = Number.isFinite(pageRaw) && pageRaw >= 1 ? Math.floor(pageRaw) : 1;
@@ -340,17 +396,21 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
       }
       const pinnedOnly = req.query.pinnedOnly === 'true';
 
-      const data = await rpc('lb_get_workspace', {
-        p_token: token,
-        p_page: page,
-        p_page_size: pageSize,
-        p_q: q,
-        p_category_id: categoryIdRaw || null,
-        p_tags: selectedTags,
-        p_tag_match_mode: tagMatchMode,
-        p_date_from: dateFromRaw || null,
-        p_pinned_only: pinnedOnly,
-      });
+      const data = await rpc(
+        'lb_get_workspace',
+        {
+          p_token: token,
+          p_page: page,
+          p_page_size: pageSize,
+          p_q: q,
+          p_category_id: categoryIdRaw || null,
+          p_tags: selectedTags,
+          p_tag_match_mode: tagMatchMode,
+          p_date_from: dateFromRaw || null,
+          p_pinned_only: pinnedOnly,
+        },
+        { provider }
+      );
 
       res.json(data);
     } catch (err) {
@@ -360,7 +420,7 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
 
   router.get('/logs/export', async (req, res, next) => {
     try {
-      const token = requireSessionFromCookie(req);
+      const { token, provider } = requireSessionFromCookie(req);
       const ip = getClientIp(req);
       if (!(await enforceLimit(res, 'export', ip, 20, 5 * 60_000))) return;
 
@@ -385,15 +445,19 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
       }
       const pinnedOnly = req.query.pinnedOnly === 'true';
 
-      const logs = await rpc('lb_export_logs', {
-        p_token: token,
-        p_q: q,
-        p_category_id: categoryIdRaw || null,
-        p_tags: selectedTags,
-        p_tag_match_mode: tagMatchMode,
-        p_date_from: dateFromRaw || null,
-        p_pinned_only: pinnedOnly,
-      });
+      const logs = await rpc(
+        'lb_export_logs',
+        {
+          p_token: token,
+          p_q: q,
+          p_category_id: categoryIdRaw || null,
+          p_tags: selectedTags,
+          p_tag_match_mode: tagMatchMode,
+          p_date_from: dateFromRaw || null,
+          p_pinned_only: pinnedOnly,
+        },
+        { provider }
+      );
 
       res.json({ logs });
     } catch (err) {
@@ -404,7 +468,7 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
   /* ---------------- Categories ---------------- */
   router.post('/categories', requireJsonContentType, async (req, res, next) => {
     try {
-      const token = requireSessionFromCookie(req);
+      const { token, provider } = requireSessionFromCookie(req);
       const body = requireBodyObject(req);
       const name = typeof body.name === 'string' ? body.name.trim() : '';
       if (body.color !== undefined && body.color !== null && typeof body.color !== 'string') {
@@ -422,11 +486,15 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
         throw new BffError('Category color must be a valid #RRGGBB hex code.', 400, 'VALIDATION_ERROR');
       }
 
-      const cat = await rpc('lb_create_category', {
-        p_token: token,
-        p_name: name,
-        p_color: color,
-      });
+      const cat = await rpc(
+        'lb_create_category',
+        {
+          p_token: token,
+          p_name: name,
+          p_color: color,
+        },
+        { provider }
+      );
       res.status(201).json(cat);
     } catch (err) {
       next(err);
@@ -435,7 +503,7 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
 
   router.patch('/categories/:id', requireJsonContentType, async (req, res, next) => {
     try {
-      const token = requireSessionFromCookie(req);
+      const { token, provider } = requireSessionFromCookie(req);
       if (!isValidUuid(req.params.id)) {
         throw new BffError('Invalid category ID.', 400, 'VALIDATION_ERROR');
       }
@@ -456,12 +524,16 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
         throw new BffError('Category color must be a valid #RRGGBB hex code.', 400, 'VALIDATION_ERROR');
       }
 
-      const cat = await rpc('lb_update_category', {
-        p_token: token,
-        p_id: req.params.id,
-        p_name: name,
-        p_color: color,
-      });
+      const cat = await rpc(
+        'lb_update_category',
+        {
+          p_token: token,
+          p_id: req.params.id,
+          p_name: name,
+          p_color: color,
+        },
+        { provider }
+      );
       res.json(cat);
     } catch (err) {
       next(err);
@@ -470,11 +542,11 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
 
   router.delete('/categories/:id', async (req, res, next) => {
     try {
-      const token = requireSessionFromCookie(req);
+      const { token, provider } = requireSessionFromCookie(req);
       if (!isValidUuid(req.params.id)) {
         throw new BffError('Invalid category ID.', 400, 'VALIDATION_ERROR');
       }
-      await rpc('lb_delete_category', { p_token: token, p_id: req.params.id });
+      await rpc('lb_delete_category', { p_token: token, p_id: req.params.id }, { provider });
       res.json({ ok: true });
     } catch (err) {
       next(err);
@@ -484,7 +556,7 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
   /* ---------------- Tags ---------------- */
   router.post('/tags', requireJsonContentType, async (req, res, next) => {
     try {
-      const token = requireSessionFromCookie(req);
+      const { token, provider } = requireSessionFromCookie(req);
       const body = requireBodyObject(req);
       const name = typeof body.name === 'string' ? body.name.trim() : '';
       if (body.color !== undefined && body.color !== null && typeof body.color !== 'string') {
@@ -498,11 +570,15 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
         throw new BffError('Tag color must be a valid #RRGGBB hex code.', 400, 'VALIDATION_ERROR');
       }
 
-      const tag = await rpc('lb_create_or_get_tag', {
-        p_token: token,
-        p_name: name,
-        p_color: color,
-      });
+      const tag = await rpc(
+        'lb_create_or_get_tag',
+        {
+          p_token: token,
+          p_name: name,
+          p_color: color,
+        },
+        { provider }
+      );
       res.status(201).json(tag);
     } catch (err) {
       next(err);
@@ -511,7 +587,7 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
 
   router.patch('/tags/:id', requireJsonContentType, async (req, res, next) => {
     try {
-      const token = requireSessionFromCookie(req);
+      const { token, provider } = requireSessionFromCookie(req);
       if (!isValidUuid(req.params.id)) {
         throw new BffError('Invalid tag ID.', 400, 'VALIDATION_ERROR');
       }
@@ -528,12 +604,16 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
         throw new BffError('Tag color must be a valid #RRGGBB hex code.', 400, 'VALIDATION_ERROR');
       }
 
-      const tag = await rpc('lb_update_tag', {
-        p_token: token,
-        p_id: req.params.id,
-        p_name: name,
-        p_color: color,
-      });
+      const tag = await rpc(
+        'lb_update_tag',
+        {
+          p_token: token,
+          p_id: req.params.id,
+          p_name: name,
+          p_color: color,
+        },
+        { provider }
+      );
       res.json(tag);
     } catch (err) {
       next(err);
@@ -542,11 +622,11 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
 
   router.delete('/tags/:id', async (req, res, next) => {
     try {
-      const token = requireSessionFromCookie(req);
+      const { token, provider } = requireSessionFromCookie(req);
       if (!isValidUuid(req.params.id)) {
         throw new BffError('Invalid tag ID.', 400, 'VALIDATION_ERROR');
       }
-      await rpc('lb_delete_tag', { p_token: token, p_id: req.params.id });
+      await rpc('lb_delete_tag', { p_token: token, p_id: req.params.id }, { provider });
       res.json({ ok: true });
     } catch (err) {
       next(err);
@@ -556,7 +636,7 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
   /* ---------------- Logs CRUD, Bulk & Import ---------------- */
   router.post('/logs', requireJsonContentType, async (req, res, next) => {
     try {
-      const token = requireSessionFromCookie(req);
+      const { token, provider } = requireSessionFromCookie(req);
       const body = requireBodyObject(req);
       const message = typeof body.message === 'string' ? body.message.trim() : '';
       if (!message || message.length > MAX_LOG_MESSAGE_LENGTH) {
@@ -582,14 +662,18 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
         throw new BffError('Pinned field must be a boolean.', 400, 'VALIDATION_ERROR');
       }
 
-      const log = await rpc('lb_create_log', {
-        p_token: token,
-        p_message: message,
-        p_category_id: categoryId,
-        p_tags: tags,
-        p_pinned: parsedPinned.value,
-        p_created_at: null,
-      });
+      const log = await rpc(
+        'lb_create_log',
+        {
+          p_token: token,
+          p_message: message,
+          p_category_id: categoryId,
+          p_tags: tags,
+          p_pinned: parsedPinned.value,
+          p_created_at: null,
+        },
+        { provider }
+      );
       res.status(201).json(log);
     } catch (err) {
       next(err);
@@ -598,7 +682,7 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
 
   router.post('/logs/bulk', requireJsonContentType, async (req, res, next) => {
     try {
-      const token = requireSessionFromCookie(req);
+      const { token, provider } = requireSessionFromCookie(req);
       const ip = getClientIp(req);
       if (!(await enforceLimit(res, 'bulk_ip', ip, 40, 60_000))) return;
 
@@ -631,13 +715,17 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
         throw new BffError('Tag name is required.', 400, 'VALIDATION_ERROR');
       }
 
-      const affected = await rpc<number>('lb_bulk_logs_action', {
-        p_token: token,
-        p_ids: ids,
-        p_action: actionType,
-        p_category_id: categoryId,
-        p_tag: actionType === 'add_tag' ? tag : null,
-      });
+      const affected = await rpc<number>(
+        'lb_bulk_logs_action',
+        {
+          p_token: token,
+          p_ids: ids,
+          p_action: actionType,
+          p_category_id: categoryId,
+          p_tag: actionType === 'add_tag' ? tag : null,
+        },
+        { provider }
+      );
 
       res.json({ affected: affected ?? 0 });
     } catch (err) {
@@ -647,7 +735,7 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
 
   router.post('/logs/import', requireJsonContentType, async (req, res, next) => {
     try {
-      const token = requireSessionFromCookie(req);
+      const { token, provider } = requireSessionFromCookie(req);
       const ip = getClientIp(req);
       if (!(await enforceLimit(res, 'import_ip', ip, 10, 5 * 60_000))) return;
 
@@ -722,10 +810,14 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
         });
       }
 
-      const result = await rpc('lb_import_logs', {
-        p_token: token,
-        p_records: sanitizedRecords,
-      });
+      const result = await rpc(
+        'lb_import_logs',
+        {
+          p_token: token,
+          p_records: sanitizedRecords,
+        },
+        { provider }
+      );
       res.json(result);
     } catch (err) {
       next(err);
@@ -734,7 +826,7 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
 
   router.patch('/logs/:id', requireJsonContentType, async (req, res, next) => {
     try {
-      const token = requireSessionFromCookie(req);
+      const { token, provider } = requireSessionFromCookie(req);
       if (!isValidUuid(req.params.id)) {
         throw new BffError('Invalid log ID.', 400, 'VALIDATION_ERROR');
       }
@@ -778,15 +870,19 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
         pinned = parsedPinned.value;
       }
 
-      const log = await rpc('lb_update_log', {
-        p_token: token,
-        p_id: req.params.id,
-        p_message: message,
-        p_category_id: categoryId,
-        p_clear_category: hasCategoryField && categoryId === null,
-        p_tags: tags,
-        p_pinned: pinned,
-      });
+      const log = await rpc(
+        'lb_update_log',
+        {
+          p_token: token,
+          p_id: req.params.id,
+          p_message: message,
+          p_category_id: categoryId,
+          p_clear_category: hasCategoryField && categoryId === null,
+          p_tags: tags,
+          p_pinned: pinned,
+        },
+        { provider }
+      );
       res.json(log);
     } catch (err) {
       next(err);
@@ -795,11 +891,11 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
 
   router.post('/logs/:id/toggle-pin', async (req, res, next) => {
     try {
-      const token = requireSessionFromCookie(req);
+      const { token, provider } = requireSessionFromCookie(req);
       if (!isValidUuid(req.params.id)) {
         throw new BffError('Invalid log ID.', 400, 'VALIDATION_ERROR');
       }
-      const log = await rpc('lb_toggle_pin', { p_token: token, p_id: req.params.id });
+      const log = await rpc('lb_toggle_pin', { p_token: token, p_id: req.params.id }, { provider });
       res.json(log);
     } catch (err) {
       next(err);
@@ -808,11 +904,11 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
 
   router.delete('/logs/:id', async (req, res, next) => {
     try {
-      const token = requireSessionFromCookie(req);
+      const { token, provider } = requireSessionFromCookie(req);
       if (!isValidUuid(req.params.id)) {
         throw new BffError('Invalid log ID.', 400, 'VALIDATION_ERROR');
       }
-      await rpc('lb_delete_log', { p_token: token, p_id: req.params.id });
+      await rpc('lb_delete_log', { p_token: token, p_id: req.params.id }, { provider });
       res.json({ ok: true });
     } catch (err) {
       next(err);
@@ -822,8 +918,8 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
   /* ---------------- API Tokens & Webhook ---------------- */
   router.get('/tokens', async (req, res, next) => {
     try {
-      const token = requireSessionFromCookie(req);
-      const tokens = await rpc('lb_list_api_tokens', { p_token: token });
+      const { token, provider } = requireSessionFromCookie(req);
+      const tokens = await rpc('lb_list_api_tokens', { p_token: token }, { provider });
       res.json({ tokens });
     } catch (err) {
       next(err);
@@ -832,7 +928,7 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
 
   router.post('/tokens', requireJsonContentType, async (req, res, next) => {
     try {
-      const token = requireSessionFromCookie(req);
+      const { token, provider } = requireSessionFromCookie(req);
       const ip = getClientIp(req);
       if (!(await enforceLimit(res, 'create_token_ip', ip, 15, 15 * 60_000))) return;
 
@@ -841,7 +937,7 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
       if (!name || name.length > 64) {
         throw new BffError('Token name must be between 1 and 64 characters.', 400, 'VALIDATION_ERROR');
       }
-      const created = await rpc('lb_create_api_token', { p_token: token, p_name: name });
+      const created = await rpc('lb_create_api_token', { p_token: token, p_name: name }, { provider });
       res.status(201).json(created);
     } catch (err) {
       next(err);
@@ -850,11 +946,11 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
 
   router.delete('/tokens/:id', async (req, res, next) => {
     try {
-      const token = requireSessionFromCookie(req);
+      const { token, provider } = requireSessionFromCookie(req);
       if (!isValidUuid(req.params.id)) {
         throw new BffError('Invalid token ID.', 400, 'VALIDATION_ERROR');
       }
-      await rpc('lb_delete_api_token', { p_token: token, p_id: req.params.id });
+      await rpc('lb_delete_api_token', { p_token: token, p_id: req.params.id }, { provider });
       res.json({ ok: true });
     } catch (err) {
       next(err);
@@ -868,6 +964,7 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
       if (!(await enforceLimit(res, 'webhook_ip', ip, limits.webhookIpMax, 60_000))) return;
 
       const body = requireBodyObject(req);
+      const provider = getRequestProvider(req);
       const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
       const bearerToken = authHeader.toLowerCase().startsWith('bearer ') ? authHeader.slice(7).trim() : '';
       const headerKey = typeof req.headers['x-api-key'] === 'string' ? req.headers['x-api-key'].trim() : '';
@@ -909,13 +1006,17 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
         throw new BffError('Pinned field must be a boolean.', 400, 'VALIDATION_ERROR');
       }
 
-      const data = await rpc('lb_ingest_webhook', {
-        p_raw_token: rawToken,
-        p_message: message,
-        p_category: category,
-        p_tags: tags,
-        p_pinned: parsedPinned.value,
-      });
+      const data = await rpc(
+        'lb_ingest_webhook',
+        {
+          p_raw_token: rawToken,
+          p_message: message,
+          p_category: category,
+          p_tags: tags,
+          p_pinned: parsedPinned.value,
+        },
+        { provider }
+      );
 
       res.status(201).json(data);
     } catch (err) {
@@ -955,10 +1056,18 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
   app.disable('x-powered-by');
   app.set('trust proxy', options.trustProxy !== undefined ? parseTrustProxy(options.trustProxy) : parseTrustProxy());
 
-  const cfg = getSupabaseServerConfig();
+  const supabaseCfg = getProviderServerConfig('supabase');
+  const arianetCfg = getProviderServerConfig('arianet');
   const supabaseOrigin = (() => {
     try {
-      return cfg.supabaseUrl ? new URL(cfg.supabaseUrl).origin : '';
+      return supabaseCfg.url ? new URL(supabaseCfg.url).origin : '';
+    } catch {
+      return '';
+    }
+  })();
+  const arianetOrigin = (() => {
+    try {
+      return arianetCfg.url ? new URL(arianetCfg.url).origin : '';
     } catch {
       return '';
     }
@@ -985,12 +1094,16 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
           styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
           fontSrc: ["'self'", 'https://fonts.gstatic.com', 'data:'],
           imgSrc: ["'self'", 'data:', 'blob:'],
-          connectSrc: [
-            "'self'",
-            ...(!isProd ? ['ws://localhost:*', 'ws://127.0.0.1:*'] : []),
-            ...(supabaseOrigin ? [supabaseOrigin] : []),
-            'https://challenges.cloudflare.com',
-          ],
+          connectSrc: Array.from(
+            new Set([
+              "'self'",
+              ...(!isProd ? ['ws://localhost:*', 'ws://127.0.0.1:*'] : []),
+              ...(supabaseOrigin ? [supabaseOrigin] : []),
+              ...(arianetOrigin ? [arianetOrigin] : []),
+              'https://*.baas.arianet.app',
+              'https://challenges.cloudflare.com',
+            ])
+          ),
           objectSrc: ["'none'"],
           baseUri: ["'self'"],
           formAction: ["'self'"],
@@ -1024,14 +1137,29 @@ async function startServer() {
     });
   }
 
-  // Periodic background session & rate-limit cleanup if server-side secret key is configured
-  const cfg = getSupabaseServerConfig();
-  if (cfg.supabaseConfigured && cfg.supabaseSecretKey) {
-    const cleanupIntervalMs = 6 * 60 * 60 * 1000;
+  // Periodic background session & rate-limit cleanup if server-side secret keys are configured
+  const cleanupIntervalMs = 6 * 60 * 60 * 1000;
+  const supabaseCfg = getSupabaseServerConfig();
+  const arianetCfg = getProviderServerConfig('arianet');
+  if (
+    (supabaseCfg.supabaseConfigured && supabaseCfg.supabaseSecretKey) ||
+    (arianetCfg.configured && arianetCfg.secretKey)
+  ) {
     const timer = setInterval(() => {
-      callSupabaseRpc<number>('lb_cleanup_expired_sessions', { p_batch_size: 1000 }, { useServiceRole: true }).catch(
-        () => {}
-      );
+      if (supabaseCfg.supabaseConfigured && supabaseCfg.supabaseSecretKey) {
+        callSupabaseRpc<number>(
+          'lb_cleanup_expired_sessions',
+          { p_batch_size: 1000 },
+          { useServiceRole: true, provider: 'supabase' }
+        ).catch(() => {});
+      }
+      if (arianetCfg.configured && arianetCfg.secretKey) {
+        callSupabaseRpc<number>(
+          'lb_cleanup_expired_sessions',
+          { p_batch_size: 1000 },
+          { useServiceRole: true, provider: 'arianet' }
+        ).catch(() => {});
+      }
     }, cleanupIntervalMs);
     timer.unref();
   }

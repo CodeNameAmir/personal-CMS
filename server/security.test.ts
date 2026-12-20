@@ -921,3 +921,102 @@ test('EMAIL_NOT_VERIFIED maps to HTTP 403 and public config/CSP permit Turnstile
   );
 });
 
+test('Express BFF isolates Supabase and Arianet sessions, exposes public provider profiles only, and allows Arianet in CSP', async () => {
+  const providerCalls: Array<{ fn: string; provider: string }> = [];
+
+  await withTestServer(
+    () => null,
+    async (baseUrl) => {
+      const cfgRes = await fetch(`${baseUrl}/api/config`);
+      assert.equal(cfgRes.status, 200);
+      const csp = cfgRes.headers.get('content-security-policy') || '';
+      assert.match(csp, /connect-src[^;]*https:\/\/\*\.baas\.arianet\.app/);
+      const cfgBody = await cfgRes.json();
+      assert.ok(cfgBody.providers?.supabase);
+      assert.ok(cfgBody.providers?.arianet);
+      assert.equal('serviceRoleKey' in cfgBody.providers.arianet, false);
+      assert.equal('secretKey' in cfgBody.providers.supabase, false);
+      assert.equal('ARIANET_SERVICE_ROLE_KEY' in cfgBody, false);
+
+      // Login against Arianet -> sets isolated lb_session_arianet cookie
+      const ariaLogin = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+          'X-Cloud-Provider': 'arianet',
+        },
+        body: JSON.stringify({ username: 'bob', password: 'valid-password' }),
+      });
+      assert.equal(ariaLogin.status, 200);
+      const ariaCookie = ariaLogin.headers.get('set-cookie') || '';
+      assert.match(ariaCookie, /lb_session_arianet=lbs_arianet_cookie_token/);
+      assert.equal(/lb_session=lbs_arianet_cookie_token/.test(ariaCookie), false);
+
+      // Login against Supabase -> sets lb_session cookie
+      const supaLogin = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+          'X-Cloud-Provider': 'supabase',
+        },
+        body: JSON.stringify({ username: 'alice', password: 'valid-password' }),
+      });
+      assert.equal(supaLogin.status, 200);
+      const supaCookie = supaLogin.headers.get('set-cookie') || '';
+      assert.match(supaCookie, /lb_session=lbs_supabase_cookie_token/);
+
+      // Sending only Supabase cookie on an Arianet request must fail 401
+      const crossProvider = await fetch(`${baseUrl}/api/auth/me`, {
+        headers: {
+          'X-Cloud-Provider': 'arianet',
+          Cookie: 'lb_session=lbs_supabase_cookie_token',
+        },
+      });
+      assert.equal(crossProvider.status, 401);
+
+      // Sending Arianet cookie on Arianet request succeeds and forwards provider='arianet'
+      const ariaMe = await fetch(`${baseUrl}/api/auth/me`, {
+        headers: {
+          'X-Cloud-Provider': 'arianet',
+          Cookie: 'lb_session_arianet=lbs_arianet_cookie_token',
+        },
+      });
+      assert.equal(ariaMe.status, 200);
+      assert.ok(providerCalls.some((c) => c.fn === 'lb_login' && c.provider === 'arianet'));
+      assert.ok(providerCalls.some((c) => c.fn === 'lb_login' && c.provider === 'supabase'));
+      assert.ok(providerCalls.some((c) => c.fn === 'lb_me' && c.provider === 'arianet'));
+    },
+    {
+      rpcCaller: async <T>(
+        fn: string,
+        _params: Record<string, unknown>,
+        options?: { provider?: string }
+      ) => {
+        const provider = options?.provider || 'supabase';
+        providerCalls.push({ fn, provider });
+        if (fn === 'lb_login') {
+          return {
+            token: provider === 'arianet' ? 'lbs_arianet_cookie_token' : 'lbs_supabase_cookie_token',
+            user: {
+              id: provider === 'arianet' ? 'u-aria' : 'u-supa',
+              username: provider === 'arianet' ? 'bob' : 'alice',
+              must_change_password: false,
+            },
+          } as T;
+        }
+        if (fn === 'lb_me') {
+          return {
+            id: provider === 'arianet' ? 'u-aria' : 'u-supa',
+            username: provider === 'arianet' ? 'bob' : 'alice',
+            must_change_password: false,
+          } as T;
+        }
+        return null as T;
+      },
+    }
+  );
+});
+
+

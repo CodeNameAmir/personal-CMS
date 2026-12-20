@@ -3,6 +3,13 @@ import net from 'node:net';
 import type { NextFunction, Request, Response } from 'express';
 
 export const SESSION_COOKIE_NAME = 'lb_session';
+export const ARIANET_SESSION_COOKIE_NAME = 'lb_session_arianet';
+export type SessionProviderId = 'supabase' | 'arianet';
+
+export function getSessionCookieName(provider: SessionProviderId = 'supabase'): string {
+  return provider === 'arianet' ? ARIANET_SESSION_COOKIE_NAME : SESSION_COOKIE_NAME;
+}
+
 export const MAX_LOG_MESSAGE_LENGTH = 10_000;
 export const MAX_CATEGORY_NAME_LENGTH = 64;
 export const MAX_TAG_NAME_LENGTH = 32;
@@ -249,19 +256,31 @@ export function buildSessionCookieAttributes(req: Request, clear = false): strin
   return attrs;
 }
 
-export function setSessionCookie(res: Response, req: Request, token: string): void {
+export function setSessionCookie(
+  res: Response,
+  req: Request,
+  token: string,
+  provider: SessionProviderId = 'supabase'
+): void {
   const attrs = buildSessionCookieAttributes(req, false);
-  res.setHeader('Set-Cookie', `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; ${attrs.join('; ')}`);
+  const name = getSessionCookieName(provider);
+  res.setHeader('Set-Cookie', `${name}=${encodeURIComponent(token)}; ${attrs.join('; ')}`);
 }
 
-export function clearSessionCookie(res: Response, req: Request): void {
+export function clearSessionCookie(
+  res: Response,
+  req: Request,
+  provider: SessionProviderId = 'supabase'
+): void {
   const attrs = buildSessionCookieAttributes(req, true);
-  res.setHeader('Set-Cookie', `${SESSION_COOKIE_NAME}=; ${attrs.join('; ')}`);
+  const name = getSessionCookieName(provider);
+  res.setHeader('Set-Cookie', `${name}=; ${attrs.join('; ')}`);
 }
 
-export function getSessionCookie(req: Request): string | null {
+export function getSessionCookie(req: Request, provider: SessionProviderId = 'supabase'): string | null {
   const cookies = parseCookies(req.headers.cookie);
-  const raw = cookies[SESSION_COOKIE_NAME];
+  const name = getSessionCookieName(provider);
+  const raw = cookies[name];
   if (!raw || raw.length > 256) return null;
   return raw;
 }

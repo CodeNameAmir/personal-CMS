@@ -14,7 +14,8 @@ import {
   Search,
 } from 'lucide-react';
 import { getTranslator } from '../i18n/translations';
-import type { Language } from '../types/logbook';
+import type { CloudProviderId, Language } from '../types/logbook';
+import { DEFAULT_CLOUD_PROVIDER, getProviderStorageLabelKey } from '../utils/cloudProvider';
 import { BrandLogo } from './BrandLogo';
 
 const ROW_WIDTHS = ['w-3/4', 'w-2/3', 'w-4/5', 'w-1/2', 'w-5/6', 'w-3/5', 'w-2/3'];
@@ -306,12 +307,14 @@ interface WorkspaceShellSkeletonProps {
   lang: Language;
   collapsed?: boolean;
   isStatsRoute?: boolean;
+  provider?: CloudProviderId;
 }
 
 export const WorkspaceShellSkeleton: React.FC<WorkspaceShellSkeletonProps> = ({
   lang,
   collapsed = false,
   isStatsRoute = false,
+  provider = DEFAULT_CLOUD_PROVIDER,
 }) => {
   const t = getTranslator(lang);
 
@@ -344,7 +347,7 @@ export const WorkspaceShellSkeleton: React.FC<WorkspaceShellSkeletonProps> = ({
                   <div className="mt-[2px] flex items-center gap-[5px] text-[0.72rem] leading-tight text-[var(--text-muted)]">
                     <span className="w-[6px] h-[6px] rounded-full bg-[#10b981] shrink-0" />
                     <Cloud className="w-[11px] h-[11px] shrink-0" />
-                    <span className="truncate">{t('supabasePostgresLabel')}</span>
+                    <span className="truncate">{t(getProviderStorageLabelKey(provider))}</span>
                   </div>
                 </div>
               </div>

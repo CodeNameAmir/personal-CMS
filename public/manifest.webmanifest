@@ -1,0 +1,19 @@
+{
+  "id": "/",
+  "name": "Logbook",
+  "short_name": "Logbook",
+  "description": "Structured bilingual log manager with Supabase and Arianet cloud profiles.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "theme_color": "#0f1014",
+  "background_color": "#0f1014",
+  "icons": [
+    {
+      "src": "/assets/aistudio/logo_7d3f232b.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}

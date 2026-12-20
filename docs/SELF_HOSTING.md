@@ -6,8 +6,8 @@ This guide describes how to deploy Logbook using placeholders only. Do not commi
 
 ## 1. Prerequisites
 
-- A Supabase project initialized with the **unified `supabase/schema.sql`** (tables, RLS policies, and `lb_*` RPCs including `lb_verify_email` and email/username `lb_login` returning `EMAIL_NOT_VERIFIED`).
-- The **`public-auth` Edge Function** deployed with **`verify_jwt = false`**, handling `signup` and `resend_otp` actions.
+- A Supabase project (`https://<your-project>.supabase.co`) and/or an Arianet project (`https://<project-ref>.baas.arianet.app`) initialized with the **unified `supabase/schema.sql`** (tables, RLS policies, and `lb_*` RPCs including `lb_verify_email` and email/username `lb_login` returning `EMAIL_NOT_VERIFIED`).
+- The **`public-auth` Edge Function** deployed on each enabled provider with **`verify_jwt = false`**, handling `signup` and `resend_otp` actions.
 - A **Cloudflare Turnstile** widget and key pair (site key for frontend, secret key for `public-auth`).
 - A **Resend** API key and verified sender domain (stored only in Supabase Edge Function secrets).
 - [Bun](https://bun.sh/) (lockfile: `bun.lock`) and Node.js 20+.
@@ -36,6 +36,9 @@ Copy `.env.example` and configure only the values needed for your hosting mode.
 | --- | --- |
 | `VITE_SUPABASE_URL` | `https://<your-project>.supabase.co` |
 | `VITE_SUPABASE_PUBLISHABLE_KEY` | `<your-supabase-publishable-or-anon-key>` |
+| `VITE_SUPABASE_ANON_KEY` | Optional alias for `VITE_SUPABASE_PUBLISHABLE_KEY` |
+| `VITE_ARIANET_URL` | `https://<project-ref>.baas.arianet.app` |
+| `VITE_ARIANET_ANON_KEY` | `your_arianet_anon_key` |
 | `VITE_TURNSTILE_SITE_KEY` | `<your-turnstile-site-key>` |
 
 ### Express BFF (Optional Server Runtime)
@@ -43,15 +46,18 @@ Copy `.env.example` and configure only the values needed for your hosting mode.
 | Variable | Purpose |
 | --- | --- |
 | `SUPABASE_URL` | `https://<your-project>.supabase.co` |
-| `SUPABASE_PUBLISHABLE_KEY` | Public Supabase publishable / anon key |
+| `SUPABASE_PUBLISHABLE_KEY` / `SUPABASE_ANON_KEY` | Public Supabase publishable / anon key |
+| `ARIANET_URL` | `https://<project-ref>.baas.arianet.app` |
+| `ARIANET_ANON_KEY` | Public Arianet anon key (`your_arianet_anon_key`) |
 | `TURNSTILE_SITE_KEY` | Public Cloudflare Turnstile site key served via `GET /api/config` |
 | `ALLOWED_ORIGINS` | Comma-separated origins allowed by CORS/CSRF (e.g., `https://<your-domain.example.com>`) |
 | `APP_URL` | Canonical public URL (`https://<your-domain.example.com>`) |
 | `TRUST_PROXY` | Defaults to `false`. Set to `1`, `loopback`, or explicit proxy IP/CIDR list only behind a trusted reverse proxy (never `"true"`). |
 | `COOKIE_SAME_SITE` | Optional override on HTTPS (`lax`, `strict`, or default `none` with `Partitioned`) |
-| `SUPABASE_SECRET_KEY` | Optional server-only key for periodic `lb_cleanup_expired_sessions` cleanup |
+| `SUPABASE_SECRET_KEY` / `SUPABASE_SERVICE_ROLE_KEY` | Optional server-only key for periodic Supabase `lb_cleanup_expired_sessions` cleanup |
+| `ARIANET_SERVICE_ROLE_KEY` | Optional server-only key for periodic Arianet `lb_cleanup_expired_sessions` cleanup |
 
-Never expose `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_SECRET_KEY`, `RESEND_API_KEY`, or `TURNSTILE_SECRET_KEY` in `VITE_*` variables or static hosting builds.
+Never expose `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_SECRET_KEY`, `ARIANET_SERVICE_ROLE_KEY`, `RESEND_API_KEY`, or `TURNSTILE_SECRET_KEY` in `VITE_*` variables or static hosting builds.
 
 ---
 
@@ -69,10 +75,12 @@ npm run build
 Deploy the contents of `./dist` to your static host:
 
 - **Cloudflare Pages / Netlify**: Automatically reads [`public/_headers`](../public/_headers) (copied into `dist/_headers`).
-- **GitHub Pages**: Uses `.github/workflows/deploy.yml` and `public/CNAME`. Configure GitHub repository secrets:
+- **GitHub Pages**: Uses `.github/workflows/deploy.yml` and `public/CNAME`. Configure GitHub repository secrets (with optional `vars` fallback):
   - `VITE_SUPABASE_URL`
-  - `VITE_SUPABASE_PUBLISHABLE_KEY`
-  - `VITE_TURNSTILE_SITE_KEY` (recommended to pass explicitly in `.github/workflows/deploy.yml` alongside the other `VITE_*` secrets)
+  - `VITE_SUPABASE_PUBLISHABLE_KEY` (or `VITE_SUPABASE_ANON_KEY`)
+  - `VITE_ARIANET_URL`
+  - `VITE_ARIANET_ANON_KEY`
+  - `VITE_TURNSTILE_SITE_KEY`
   - Object storage deployment secrets if syncing to S3-compatible storage.
 - **Nginx**: Use Option B in [`deploy/nginx-security.conf`](../deploy/nginx-security.conf), replacing the placeholder domain with `<your-domain.example.com>`.
 - **SPA Routing**: Ensure `/login`, `/signup`, `/verify-email`, `/change-password`, and `/stats` fall back to `/index.html`.
@@ -88,7 +96,7 @@ If your host does not honor `_headers` (e.g., GitHub Pages or plain S3 object st
 - `Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()`
 - `Content-Security-Policy`:
   ```text
-  default-src 'self'; script-src 'self' https://challenges.cloudflare.com; frame-src 'self' https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; connect-src 'self' https://<your-project>.supabase.co wss://<your-project>.supabase.co https://challenges.cloudflare.com; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'
+  default-src 'self'; script-src 'self' https://challenges.cloudflare.com; frame-src 'self' https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; connect-src 'self' https://*.supabase.co wss://*.supabase.co https://*.baas.arianet.app https://challenges.cloudflare.com; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'
   ```
 
 ---
@@ -127,11 +135,30 @@ curl -X POST "https://<your-project>.supabase.co/rest/v1/rpc/lb_ingest_webhook" 
   }'
 ```
 
+### Static Hosting — Arianet (`POST /rest/v1/rpc/lb_ingest_webhook`)
+
+```bash
+curl -X POST "https://<project-ref>.baas.arianet.app/rest/v1/rpc/lb_ingest_webhook" \
+  -H "apikey: your_arianet_anon_key" \
+  -H "Authorization: Bearer your_arianet_anon_key" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "p_raw_token": "lbk_<your-api-token>",
+    "p_message": "Backup completed successfully",
+    "p_category": "Deployment",
+    "p_tags": ["prod", "backup"],
+    "p_pinned": false
+  }'
+```
+
 ### Express BFF (`POST /api/webhook`)
+
+Pass `X-Cloud-Provider: supabase` (default) or `X-Cloud-Provider: arianet`:
 
 ```bash
 curl -X POST "https://<your-domain.example.com>/api/webhook" \
   -H "Authorization: Bearer lbk_<your-api-token>" \
+  -H "X-Cloud-Provider: arianet" \
   -H "Content-Type: application/json" \
   -d '{
     "message": "Backup completed successfully",
@@ -145,8 +172,9 @@ curl -X POST "https://<your-domain.example.com>/api/webhook" \
 
 ## 7. Security Verification Checklist
 
-- [ ] No `SUPABASE_SERVICE_ROLE_KEY`, `RESEND_API_KEY`, or `TURNSTILE_SECRET_KEY` present in frontend code or build output (`dist/`).
-- [ ] `public-auth` Edge Function deployed with `verify_jwt = false` and server-side Turnstile verification.
+- [ ] No `SUPABASE_SERVICE_ROLE_KEY`, `ARIANET_SERVICE_ROLE_KEY`, `RESEND_API_KEY`, or `TURNSTILE_SECRET_KEY` present in frontend code or build output (`dist/`).
+- [ ] `public-auth` Edge Function deployed with `verify_jwt = false` and server-side Turnstile verification on each enabled provider.
 - [ ] `localhost` and `<your-domain.example.com>` registered in Cloudflare Turnstile.
-- [ ] Response headers / CSP configured for both Supabase and `https://challenges.cloudflare.com`.
+- [ ] Response headers / CSP configured for Supabase, `https://*.baas.arianet.app`, and `https://challenges.cloudflare.com`.
+- [ ] Service Worker (`/sw.js`) treats `*.baas.arianet.app`, Supabase, `/api/*`, and `challenges.cloudflare.com` strictly as Network-Only.
 - [ ] `supabase/schema.sql` enforces RLS `deny_direct_access` on all application tables.

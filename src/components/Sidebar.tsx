@@ -10,7 +10,8 @@ import {
   X,
 } from 'lucide-react';
 import { getTranslator } from '../i18n/translations';
-import type { Category, Language, LogFilters, Tag } from '../types/logbook';
+import type { Category, CloudProviderId, Language, LogFilters, Tag } from '../types/logbook';
+import { DEFAULT_CLOUD_PROVIDER, getProviderStorageLabelKey } from '../utils/cloudProvider';
 import { safeHexColor } from '../utils/logFormatters';
 import { BrandLogo } from './BrandLogo';
 import { SidebarCategoriesSkeleton, SidebarTagsSkeleton } from './WorkspaceSkeleton';
@@ -35,6 +36,7 @@ interface SidebarProps {
   mobileOpen: boolean;
   onCloseMobile: () => void;
   loading?: boolean;
+  provider?: CloudProviderId;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -57,6 +59,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   mobileOpen,
   onCloseMobile,
   loading = false,
+  provider = DEFAULT_CLOUD_PROVIDER,
 }) => {
   const t = getTranslator(lang);
   const [isOnline, setIsOnline] = useState<boolean>(() =>
@@ -107,7 +110,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   aria-hidden="true"
                 />
                 <Cloud className="w-[11px] h-[11px] shrink-0" />
-                <span className="truncate">{t('supabasePostgresLabel')}</span>
+                <span className="truncate">{t(getProviderStorageLabelKey(provider))}</span>
               </div>
             </div>
           </div>

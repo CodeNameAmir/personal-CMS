@@ -25,9 +25,11 @@ import {
   downloadSelectedLogs,
   fetchSupabaseSchema,
   fetchWorkspace,
+  getActiveCloudProvider,
   importLogs,
   logout,
   restoreSession,
+  setActiveCloudProvider,
   setPasswordChangeRequiredHandler,
   setUnauthorizedHandler,
   subscribeAuthEvents,
@@ -53,6 +55,7 @@ import { WorkspaceShellSkeleton } from './components/WorkspaceSkeleton';
 import { getTranslator } from './i18n/translations';
 import type {
   Category,
+  CloudProviderId,
   ImportResult,
   Language,
   LogEntry,
@@ -162,8 +165,10 @@ export default function App() {
     });
   };
 
+  const [provider, setProvider] = useState<CloudProviderId>(() => getActiveCloudProvider());
   const [user, setUser] = useState<UserSession | null>(null);
   const [restoringSession, setRestoringSession] = useState<boolean>(true);
+  const sessionRequestIdRef = useRef<number>(0);
   const [pathname, setPathname] = useState<string>(() =>
     typeof window !== 'undefined' ? normalizeAppPathname(window.location.pathname) : '/'
   );
@@ -271,25 +276,50 @@ export default function App() {
     });
   }, [clearWorkspaceState, navigateTo]);
 
-  // Restore HttpOnly cookie session on page load & sync sign-out across tabs
+  const handleChangeProvider = useCallback(
+    (nextProvider: CloudProviderId) => {
+      const normalized = setActiveCloudProvider(nextProvider);
+      setProvider(normalized);
+      setUser(null);
+      clearWorkspaceState();
+      setSupabaseSqlPrompt(null);
+      setPage(1);
+      const requestId = ++sessionRequestIdRef.current;
+      setRestoringSession(true);
+      restoreSession(normalized)
+        .then((resumedUser) => {
+          if (sessionRequestIdRef.current !== requestId) return;
+          setUser(resumedUser);
+        })
+        .finally(() => {
+          if (sessionRequestIdRef.current === requestId) {
+            setRestoringSession(false);
+          }
+        });
+    },
+    [clearWorkspaceState]
+  );
+
+  // Restore active provider session on page load & sync sign-out across tabs
   useEffect(() => {
-    let active = true;
-    restoreSession()
+    const requestId = ++sessionRequestIdRef.current;
+    restoreSession(getActiveCloudProvider())
       .then((resumedUser) => {
-        if (!active) return;
+        if (sessionRequestIdRef.current !== requestId) return;
         setUser(resumedUser);
       })
       .finally(() => {
-        if (active) setRestoringSession(false);
+        if (sessionRequestIdRef.current === requestId) setRestoringSession(false);
       });
 
-    const unsubscribe = subscribeAuthEvents(() => {
+    const unsubscribe = subscribeAuthEvents((signedOutProvider) => {
+      if (signedOutProvider !== getActiveCloudProvider()) return;
       setUser(null);
       clearWorkspaceState();
     });
 
     return () => {
-      active = false;
+      sessionRequestIdRef.current += 1;
       unsubscribe();
     };
   }, [clearWorkspaceState]);
@@ -737,6 +767,7 @@ export default function App() {
         lang={lang}
         collapsed={sidebarCollapsed}
         isStatsRoute={pathname === '/stats'}
+        provider={provider}
       />
     );
   }
@@ -746,6 +777,8 @@ export default function App() {
       <AuthScreen
         theme={theme}
         lang={lang}
+        provider={provider}
+        onChangeProvider={handleChangeProvider}
         initialPath={pathname}
         onNavigate={navigateTo}
         onChangeTheme={setTheme}
@@ -801,6 +834,7 @@ export default function App() {
         mobileOpen={mobileSidebarOpen}
         onCloseMobile={() => setMobileSidebarOpen(false)}
         loading={loadingLogs}
+        provider={provider}
       />
 
       <div className="flex-1 min-w-0 flex flex-col">
@@ -1146,6 +1180,7 @@ export default function App() {
           onWebhookSent={loadWorkspaceData}
           onNotify={pushToast}
           supabaseSql={supabaseSqlPrompt || undefined}
+          provider={provider}
           closeOnEscape={!pendingDelete && !taxonomyModal}
           onClose={() => setAccountModalOpen(false)}
         />

@@ -1,8 +1,22 @@
+export type CloudProviderId = 'supabase' | 'arianet';
+
+export interface ProviderServerConfig {
+  provider: CloudProviderId;
+  url: string;
+  anonKey: string;
+  secretKey: string;
+  configured: boolean;
+}
+
 export interface SupabaseServerConfig {
   supabaseUrl: string;
   supabasePublishableKey: string;
   supabaseSecretKey: string;
   supabaseConfigured: boolean;
+}
+
+export function normalizeCloudProvider(value: unknown): CloudProviderId {
+  return value === 'arianet' ? 'arianet' : 'supabase';
 }
 
 export class BffError extends Error {
@@ -16,25 +30,50 @@ export class BffError extends Error {
   }
 }
 
-export function getSupabaseServerConfig(): SupabaseServerConfig {
-  const supabaseUrl = (process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || '').trim();
-  const supabasePublishableKey = (
+export function getProviderServerConfig(provider: CloudProviderId = 'supabase'): ProviderServerConfig {
+  const normalized = normalizeCloudProvider(provider);
+  if (normalized === 'arianet') {
+    const url = (process.env.ARIANET_URL || process.env.VITE_ARIANET_URL || '').trim();
+    const anonKey = (process.env.ARIANET_ANON_KEY || process.env.VITE_ARIANET_ANON_KEY || '').trim();
+    const secretKey = (process.env.ARIANET_SERVICE_ROLE_KEY || '').trim();
+    return {
+      provider: 'arianet',
+      url,
+      anonKey,
+      secretKey,
+      configured: Boolean(url && anonKey),
+    };
+  }
+
+  const url = (process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || '').trim();
+  const anonKey = (
     process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
     process.env.SUPABASE_PUBLISHABLE_KEY ||
     process.env.SUPABASE_ANON_KEY ||
     ''
   ).trim();
-  const supabaseSecretKey = (
+  const secretKey = (
     process.env.SUPABASE_SECRET_KEY ||
     process.env.SUPABASE_SERVICE_ROLE_KEY ||
     ''
   ).trim();
 
   return {
-    supabaseUrl,
-    supabasePublishableKey,
-    supabaseSecretKey,
-    supabaseConfigured: Boolean(supabaseUrl && supabasePublishableKey),
+    provider: 'supabase',
+    url,
+    anonKey,
+    secretKey,
+    configured: Boolean(url && anonKey),
+  };
+}
+
+export function getSupabaseServerConfig(): SupabaseServerConfig {
+  const cfg = getProviderServerConfig('supabase');
+  return {
+    supabaseUrl: cfg.url,
+    supabasePublishableKey: cfg.anonKey,
+    supabaseSecretKey: cfg.secretKey,
+    supabaseConfigured: cfg.configured,
   };
 }
 
@@ -140,10 +179,18 @@ export function mapSupabaseRpcError(
 export async function callSupabaseRpc<T>(
   fn: string,
   params: Record<string, unknown>,
-  options: { useServiceRole?: boolean } = {}
+  options: { useServiceRole?: boolean; provider?: CloudProviderId } = {}
 ): Promise<T> {
-  const cfg = getSupabaseServerConfig();
-  if (!cfg.supabaseConfigured) {
+  const provider = normalizeCloudProvider(options.provider);
+  const cfg = getProviderServerConfig(provider);
+  if (!cfg.configured) {
+    if (provider === 'arianet') {
+      throw new BffError(
+        'Arianet environment variables (ARIANET_URL / ARIANET_ANON_KEY) are not configured yet.',
+        503,
+        'ARIANET_NOT_CONFIGURED'
+      );
+    }
     throw new BffError(
       'Supabase environment variables (SUPABASE_URL / SUPABASE_PUBLISHABLE_KEY) are not configured yet.',
       503,
@@ -151,8 +198,8 @@ export async function callSupabaseRpc<T>(
     );
   }
 
-  const key = options.useServiceRole && cfg.supabaseSecretKey ? cfg.supabaseSecretKey : cfg.supabasePublishableKey;
-  const endpoint = `${cfg.supabaseUrl.replace(/\/+$/, '')}/rest/v1/rpc/${encodeURIComponent(fn)}`;
+  const key = options.useServiceRole && cfg.secretKey ? cfg.secretKey : cfg.anonKey;
+  const endpoint = `${cfg.url.replace(/\/+$/, '')}/rest/v1/rpc/${encodeURIComponent(fn)}`;
 
   let res: Response;
   try {
@@ -187,3 +234,5 @@ export async function callSupabaseRpc<T>(
 
   return data as T;
 }
+
+export const callCloudRpc = callSupabaseRpc;

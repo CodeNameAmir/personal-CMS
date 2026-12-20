@@ -19,13 +19,19 @@ import {
   fetchConfig,
   fetchSupabaseSchema,
   getPendingSignupPasswordForEmail,
+  isProviderConfigured,
   login,
   publicSignup,
   resendVerificationOtp,
   setPendingSignupCredentials,
   verifyEmailOtp,
 } from '../api/client';
-import type { AppConfig, Language, ThemeId, UserSession } from '../types/logbook';
+import type { AppConfig, CloudProviderId, Language, ThemeId, UserSession } from '../types/logbook';
+import {
+  CLOUD_PROVIDER_IDS,
+  getMissingConfigMessage,
+  getProviderDisplayName,
+} from '../utils/cloudProvider';
 import { MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH } from '../utils/logFormatters';
 import { BrandLogo } from './BrandLogo';
 import { TurnstileWidget, type TurnstileWidgetHandle } from './TurnstileWidget';
@@ -69,6 +75,8 @@ function noticeClasses(kind: NoticeKind): string {
 interface AuthScreenProps {
   theme: ThemeId;
   lang: Language;
+  provider: CloudProviderId;
+  onChangeProvider: (provider: CloudProviderId) => void;
   initialPath?: string;
   onNavigate?: (path: string, replace?: boolean) => void;
   onChangeTheme: (theme: ThemeId) => void;
@@ -78,6 +86,8 @@ interface AuthScreenProps {
 
 export const AuthScreen: React.FC<AuthScreenProps> = ({
   theme,
+  provider,
+  onChangeProvider,
   initialPath,
   onNavigate,
   onChangeTheme,
@@ -208,6 +218,32 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     [onNavigate]
   );
 
+  const handleProviderSwitch = useCallback(
+    (nextProvider: CloudProviderId) => {
+      if (nextProvider === provider) return;
+      clearPendingSignupCredentials();
+      setNotice(null);
+      setResendNotice(null);
+      setSchemaMissing(false);
+      setLoginPassword('');
+      setSignupPassword('');
+      setShowLoginPassword(false);
+      setShowSignupPassword(false);
+      setVerifyCode('');
+      setOtpLocked(false);
+      setOtpExpired(false);
+      setResendCooldown(0);
+      setSignupTurnstileToken(null);
+      setSignupTurnstileError(null);
+      setResendTurnstileToken(null);
+      setResendTurnstileError(null);
+      signupTurnstileRef.current?.reset();
+      resendTurnstileRef.current?.reset();
+      onChangeProvider(nextProvider);
+    },
+    [onChangeProvider, provider]
+  );
+
   const handleCopySql = async () => {
     try {
       const res = await fetchSupabaseSchema();
@@ -239,11 +275,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     }
 
     const activeConfig = config || (await fetchConfig().catch(() => null));
-    if (!activeConfig?.supabaseConfigured) {
+    if (!activeConfig || !isProviderConfigured(activeConfig, provider)) {
       setNotice({
         kind: 'error',
-        message:
-          'Supabase environment variables (VITE_SUPABASE_URL and VITE_SUPABASE_PUBLISHABLE_KEY) are not configured yet.',
+        message: getMissingConfigMessage(provider),
       });
       return;
     }
@@ -335,11 +370,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     }
 
     const activeConfig = config || (await fetchConfig().catch(() => null));
-    if (!activeConfig?.supabaseConfigured) {
+    if (!activeConfig || !isProviderConfigured(activeConfig, provider)) {
       setNotice({
         kind: 'error',
-        message:
-          'Supabase environment variables (VITE_SUPABASE_URL and VITE_SUPABASE_PUBLISHABLE_KEY) are not configured yet.',
+        message: getMissingConfigMessage(provider),
       });
       return;
     }
@@ -354,7 +388,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       });
 
       // Keep signup password strictly in transient JS memory for immediate auto-login after OTP verification
-      setPendingSignupCredentials(result.email, signupPassword);
+      setPendingSignupCredentials(result.email, signupPassword, provider);
       setSignupPassword('');
 
       switchView('verify', {
@@ -395,11 +429,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     }
 
     const activeConfig = config || (await fetchConfig().catch(() => null));
-    if (!activeConfig?.supabaseConfigured) {
+    if (!activeConfig || !isProviderConfigured(activeConfig, provider)) {
       setNotice({
         kind: 'error',
-        message:
-          'Supabase environment variables (VITE_SUPABASE_URL and VITE_SUPABASE_PUBLISHABLE_KEY) are not configured yet.',
+        message: getMissingConfigMessage(provider),
       });
       return;
     }
@@ -439,7 +472,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       }
 
       // Verification succeeded; attempt immediate auto-login if transient password is held in memory
-      const pendingPassword = getPendingSignupPasswordForEmail(normalizedEmail);
+      const pendingPassword = getPendingSignupPasswordForEmail(normalizedEmail, provider);
       if (pendingPassword) {
         try {
           const authRes = await login({ username: normalizedEmail, password: pendingPassword });
@@ -501,6 +534,15 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       return;
     }
 
+    const activeConfig = config || (await fetchConfig().catch(() => null));
+    if (!activeConfig || !isProviderConfigured(activeConfig, provider)) {
+      setResendNotice({
+        kind: 'error',
+        message: getMissingConfigMessage(provider),
+      });
+      return;
+    }
+
     setResending(true);
     try {
       const result = await resendVerificationOtp({
@@ -547,6 +589,33 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
       <main className="w-full max-w-[420px] mx-auto my-8">
         <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-7">
+          <div
+            role="radiogroup"
+            aria-label="Cloud provider"
+            className="mb-5 grid grid-cols-2 gap-1 p-1 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)]"
+          >
+            {CLOUD_PROVIDER_IDS.map((providerId) => {
+              const selected = provider === providerId;
+              return (
+                <button
+                  key={providerId}
+                  type="button"
+                  role="radio"
+                  aria-checked={selected}
+                  disabled={submitting || resending}
+                  onClick={() => handleProviderSwitch(providerId)}
+                  className={`py-1.5 px-3 rounded-md text-xs font-medium transition-colors disabled:opacity-60 ${
+                    selected
+                      ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] border border-[var(--border-strong)]'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)] border border-transparent'
+                  }`}
+                >
+                  {getProviderDisplayName(providerId)}
+                </button>
+              );
+            })}
+          </div>
+
           {view === 'login' && (
             <>
               <div className="mb-6">

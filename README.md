@@ -1,28 +1,30 @@
 # Logbook
 
-A bilingual (**English LTR** and **Persian RTL**) structured log manager and personal CMS built with React, Vite, Tailwind CSS, TypeScript, and **Supabase (PostgreSQL)**. It supports both **static SPA hosting** and an optional **Express Backend-for-Frontend (BFF)** runtime (`server.ts`).
+A bilingual (**English LTR** and **Persian RTL**) structured log manager and personal CMS built with React, Vite, Tailwind CSS, TypeScript, and **Independent Cloud Profiles** supporting both **Supabase** (default) and **Arianet** PostgreSQL backends. It supports both **static SPA hosting** (with PWA Service Worker) and an optional **Express Backend-for-Frontend (BFF)** runtime (`server.ts`).
 
 ---
 
 ## Overview & Architecture
 
-The frontend communicates exclusively with two Supabase surfaces and never queries tables directly:
+The login screen provides a flat provider selector (**Supabase** | **Arianet**). Whichever cloud profile is active, the frontend communicates exclusively with two surfaces and never queries tables directly:
 
 1. **PostgreSQL RPCs (`/rest/v1/rpc/lb_*`)**: All authentication, workspace queries, categories, tags, logs, bulk actions, import/export, API tokens, and webhook ingestion go through hardened `SECURITY DEFINER` RPCs using session tokens (`lbs_...`) or webhook API keys (`lbk_...`).
 2. **`public-auth` Edge Function (`POST /functions/v1/public-auth`)**: Handles public account registration and OTP resending (`verify_jwt = false`, `apikey` header only) with server-side **Cloudflare Turnstile** verification and **Resend** email delivery.
 
 ### Authentication & Verification Flow
 
-- **Sign Up (`/signup`)**: Submits `{ action: "signup", username, email, password, turnstile_token }` to `POST <SUPABASE_URL>/functions/v1/public-auth` with the `apikey` header (no user JWT required). On success (or `409 EMAIL_PENDING_VERIFICATION` / `502 EMAIL_DELIVERY_FAILED`), transitions to `/verify-email`.
+- **Provider Switching**: Selecting **Supabase** or **Arianet** immediately clears transient in-memory credentials (including any pending post-OTP auto-login password), clears active workspace state, and re-evaluates auth state strictly for the chosen provider.
+- **Sign Up (`/signup`)**: Submits `{ action: "signup", username, email, password, turnstile_token }` to `POST <PROVIDER_URL>/functions/v1/public-auth` with the `apikey` header (no user JWT required). On success (or `409 EMAIL_PENDING_VERIFICATION` / `502 EMAIL_DELIVERY_FAILED`), transitions to `/verify-email`.
 - **Email Verification (`/verify-email`)**: Submits `{ p_email, p_code }` to `POST /rest/v1/rpc/lb_verify_email` (or `POST /api/auth/verify-email` when running the Express BFF) and handles `EMAIL_VERIFIED`, `ALREADY_VERIFIED`, `INVALID_OTP`, `OTP_EXPIRED`, and `OTP_LOCKED`.
-- **Resend OTP**: Submits `{ action: "resend_otp", email, turnstile_token }` to `POST <SUPABASE_URL>/functions/v1/public-auth` with a fresh Cloudflare Turnstile token and a 60-second client cooldown.
+- **Resend OTP**: Submits `{ action: "resend_otp", email, turnstile_token }` to `POST <PROVIDER_URL>/functions/v1/public-auth` with a fresh Cloudflare Turnstile token and a 60-second client cooldown.
 - **Sign In (`/login`)**: Calls `POST /rest/v1/rpc/lb_login` with `{ p_username, p_password }` (supporting either username or email up to 254 characters). If the database responds with `EMAIL_NOT_VERIFIED`, the UI redirects the user to `/verify-email` (prefilling the email when provided) to complete OTP verification or request a new code.
-- **Auto-Login After Verification**: During signup -> OTP verification, the user's password is held strictly in a transient JavaScript memory variable (`pendingSignupCredentials` in `src/api/client.ts`). It is never written to `localStorage`, `sessionStorage`, `IndexedDB`, cookies, or URLs, and is cleared immediately once auto-login finishes, fails, returns `ALREADY_VERIFIED`, the user edits the email field, switches views, signs out, or unmounts the auth screen.
+- **Auto-Login After Verification**: During signup -> OTP verification, the user's password is held strictly in a transient JavaScript memory variable (`pendingSignupCredentials` in `src/api/client.ts`), bound to the active provider. It is never written to `localStorage`, `sessionStorage`, `IndexedDB`, cookies, or URLs, and is cleared immediately on provider switch, auto-login completion/failure, `ALREADY_VERIFIED`, email edit, view switch, sign-out, or unmount.
 
-### Runtime Modes
+### Runtime Modes & Per-Provider Isolation
 
-- **Static SPA Mode**: Deploy `./dist` to any static host (GitHub Pages, Cloudflare Pages, Netlify, Nginx, or S3-compatible object storage). Calls Supabase `lb_*` RPCs directly with the public anon/publishable key. The `lbs_...` session token is stored in `window.sessionStorage` (cleared when the browser tab closes), never in `localStorage`.
-- **Express BFF Mode (`server.ts`)**: Serves `/api/*` in front of Supabase, storing `lbs_...` sessions in `HttpOnly` cookies (`SameSite=None; Secure; Partitioned` on HTTPS, `SameSite=Lax` on local HTTP) with CSRF checks (`Origin`/`Referer` + `X-Requested-With: XMLHttpRequest`), strict CORS, Helmet CSP headers, and bounded LRU rate limiting. Note: the BFF's legacy `/api/auth/signup` endpoint returns `403 SIGNUP_DISABLED`; public signup uses the `public-auth` Edge Function directly.
+- **Static SPA Mode**: Deploy `./dist` to any static host (GitHub Pages, Cloudflare Pages, Netlify, Nginx, or S3-compatible object storage). Calls the selected provider's `lb_*` RPCs directly with its public anon/publishable key. Session tokens (`lbs_...`) are isolated per provider in `window.sessionStorage` (`logbook_static_session_token_supabase` vs `logbook_static_session_token_arianet`), cleared when the browser tab closes, and never sent across providers.
+- **Express BFF Mode (`server.ts`)**: Serves `/api/*` in front of both providers, reading the `X-Cloud-Provider` header (`supabase` | `arianet`). Sessions are isolated in distinct `HttpOnly` cookies (`lb_session` for Supabase, `lb_session_arianet` for Arianet; `SameSite=None; Secure; Partitioned` on HTTPS, `SameSite=Lax` on local HTTP) with CSRF checks (`Origin`/`Referer` + `X-Requested-With: XMLHttpRequest`), strict CORS, Helmet CSP headers, and bounded LRU rate limiting. Note: the BFF's legacy `/api/auth/signup` endpoint returns `403 SIGNUP_DISABLED`; public signup uses the `public-auth` Edge Function directly.
+- **Service Worker (`public/sw.js`)**: All requests to `*.baas.arianet.app`, `*.supabase.co`, `*.supabase.in`, `challenges.cloudflare.com`, `/api/*`, `/rest/v1/*`, `/functions/v1/*`, and `/auth/v1/*` are strictly **Network-Only** and never read from or written to Cache Storage.
 
 ---
 
@@ -35,15 +37,20 @@ Only public client configuration is used in browser builds. All variables are li
 | `VITE_SUPABASE_URL` | Client build | `src/api/client.ts` | Public Supabase project URL (`https://<your-project>.supabase.co`) |
 | `VITE_SUPABASE_PUBLISHABLE_KEY` | Client build | `src/api/client.ts` | Public Supabase publishable / anon key (`<your-supabase-publishable-or-anon-key>`) |
 | `VITE_SUPABASE_ANON_KEY` | Client build (alias) | `src/api/client.ts` | Fallback alias for `VITE_SUPABASE_PUBLISHABLE_KEY` |
+| `VITE_ARIANET_URL` | Client build | `src/api/client.ts` | Public Arianet project URL (`https://<project-ref>.baas.arianet.app`) |
+| `VITE_ARIANET_ANON_KEY` | Client build | `src/api/client.ts` | Public Arianet anon key (`your_arianet_anon_key`) |
 | `VITE_TURNSTILE_SITE_KEY` | Client build | `src/api/client.ts` | Public Cloudflare Turnstile **site key** (`<your-turnstile-site-key>`) |
 | `SUPABASE_URL` | Server BFF only | `server/supabaseProxy.ts` | Supabase URL for Express BFF (falls back from `VITE_SUPABASE_URL`) |
-| `SUPABASE_PUBLISHABLE_KEY` / `SUPABASE_ANON_KEY` | Server BFF only | `server/supabaseProxy.ts` | Public key for Express BFF RPC calls |
+| `SUPABASE_PUBLISHABLE_KEY` / `SUPABASE_ANON_KEY` | Server BFF only | `server/supabaseProxy.ts` | Public key for Express BFF Supabase RPC calls |
+| `ARIANET_URL` | Server BFF only | `server/supabaseProxy.ts` | Arianet URL for Express BFF (falls back from `VITE_ARIANET_URL`) |
+| `ARIANET_ANON_KEY` | Server BFF only | `server/supabaseProxy.ts` | Public anon key for Express BFF Arianet RPC calls |
 | `TURNSTILE_SITE_KEY` | Server BFF only | `server.ts` (`/api/config`) | Public Turnstile site key served to the client by `/api/config` |
-| `SUPABASE_SECRET_KEY` / `SUPABASE_SERVICE_ROLE_KEY` | Server BFF only (optional) | `server/supabaseProxy.ts` | Optional scheduled cleanup (`lb_cleanup_expired_sessions`) in Express BFF mode — **never** place in `VITE_*` variables |
+| `SUPABASE_SECRET_KEY` / `SUPABASE_SERVICE_ROLE_KEY` | Server BFF only (optional) | `server/supabaseProxy.ts` | Optional scheduled cleanup (`lb_cleanup_expired_sessions`) for Supabase — **never** place in `VITE_*` variables |
+| `ARIANET_SERVICE_ROLE_KEY` | Server BFF only (optional) | `server/supabaseProxy.ts` | Optional scheduled cleanup (`lb_cleanup_expired_sessions`) for Arianet — **never** place in `VITE_*` variables |
 
-For GitHub Actions deployment, configure `VITE_SUPABASE_URL`, `VITE_SUPABASE_PUBLISHABLE_KEY`, and `VITE_TURNSTILE_SITE_KEY` as repository secrets in `.github/workflows/deploy.yml` (see [`docs/SELF_HOSTING.md`](docs/SELF_HOSTING.md)).
+For GitHub Actions deployment, configure `VITE_SUPABASE_URL`, `VITE_SUPABASE_PUBLISHABLE_KEY` (or `VITE_SUPABASE_ANON_KEY`), `VITE_ARIANET_URL`, `VITE_ARIANET_ANON_KEY`, and `VITE_TURNSTILE_SITE_KEY` as repository secrets (with optional `vars` fallback) in `.github/workflows/deploy.yml` (see [`docs/SELF_HOSTING.md`](docs/SELF_HOSTING.md)).
 
-> **Never place server secrets (`SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_SECRET_KEY`, `RESEND_API_KEY`, `TURNSTILE_SECRET_KEY`) in client code, `VITE_*` variables, or static hosting builds.**
+> **Never place server secrets (`SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_SECRET_KEY`, `ARIANET_SERVICE_ROLE_KEY`, `RESEND_API_KEY`, `TURNSTILE_SECRET_KEY`) in client code, `VITE_*` variables, or static hosting builds.**
 
 ---
 
@@ -79,6 +86,8 @@ Fill in the public configuration in `.env`:
 ```env
 VITE_SUPABASE_URL=https://<your-project>.supabase.co
 VITE_SUPABASE_PUBLISHABLE_KEY=<your-supabase-publishable-or-anon-key>
+VITE_ARIANET_URL=https://<project-ref>.baas.arianet.app
+VITE_ARIANET_ANON_KEY=your_arianet_anon_key
 VITE_TURNSTILE_SITE_KEY=<your-turnstile-site-key>
 ```
 
@@ -120,8 +129,9 @@ See [`docs/SELF_HOSTING.md`](docs/SELF_HOSTING.md) for complete instructions cov
 
 ## Security Model Summary
 
-- **Public keys only in client code**: No `SUPABASE_SERVICE_ROLE_KEY`, `RESEND_API_KEY`, or `TURNSTILE_SECRET_KEY` in browser code or static bundles.
-- **Zero direct table access**: No `.from(...)` or `/rest/v1/<table>` queries; every operation runs through `lb_*` RPCs with per-user session token isolation (`lbs_...`).
-- **No plaintext passwords on disk**: Passwords exist only in JS memory during the active signup -> OTP verification -> auto-login flow and are immediately cleared on completion, failure, `ALREADY_VERIFIED`, email edit, navigation, sign-out, or unmount.
+- **Public keys only in client code**: No `SUPABASE_SERVICE_ROLE_KEY`, `ARIANET_SERVICE_ROLE_KEY`, `RESEND_API_KEY`, or `TURNSTILE_SECRET_KEY` in browser code or static bundles.
+- **Zero direct table access**: No `.from(...)` or `/rest/v1/<table>` queries; every operation runs through `lb_*` RPCs with strict per-provider, per-user session token isolation (`lbs_...`).
+- **No plaintext passwords on disk**: Passwords exist only in JS memory during the active signup -> OTP verification -> auto-login flow and are immediately cleared on provider switch, completion, failure, `ALREADY_VERIFIED`, email edit, navigation, sign-out, or unmount.
+- **Service Worker Network-Only guarantee**: Requests to `*.baas.arianet.app`, `*.supabase.co`, `*.supabase.in`, `challenges.cloudflare.com`, `/api/*`, `/rest/v1/*`, `/functions/v1/*`, and `/auth/v1/*` bypass Cache Storage completely.
 - **Safe rendering & exports**: User log content is rendered as React text nodes (no raw HTML injection sinks), category/tag colors are validated against `#RRGGBB`, and CSV exports neutralize spreadsheet formula prefixes.
-- **Strict CSP & framing headers**: Allows only `'self'`, your Supabase origin, Google Fonts, and `https://challenges.cloudflare.com` for Turnstile.
+- **Strict CSP & framing headers**: Allows only `'self'`, Supabase origins, `https://*.baas.arianet.app`, Google Fonts, and `https://challenges.cloudflare.com` for Turnstile.

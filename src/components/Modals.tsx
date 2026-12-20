@@ -22,6 +22,7 @@ import {
 import {
   createApiToken,
   deleteApiToken,
+  getActiveCloudProvider,
   getLoadedConfig,
   listApiTokens,
   sendWebhookLog,
@@ -30,6 +31,7 @@ import { getTranslator } from '../i18n/translations';
 import type {
   ApiTokenRecord,
   Category,
+  CloudProviderId,
   CreatedApiToken,
   ImportResult,
   Language,
@@ -37,6 +39,11 @@ import type {
   Tag,
   ThemeId,
 } from '../types/logbook';
+import {
+  buildRpcEndpoint,
+  getProviderProfile,
+  getProviderStorageLabelKey,
+} from '../utils/cloudProvider';
 import {
   CATEGORY_PALETTE,
   MAX_CATEGORY_NAME_LENGTH,
@@ -1270,6 +1277,7 @@ interface AccountModalProps {
   onWebhookSent: () => Promise<void> | void;
   onNotify: (message: string, kind?: 'ok' | 'error' | 'info') => void;
   supabaseSql?: string;
+  provider?: CloudProviderId;
   closeOnEscape?: boolean;
   onClose: () => void;
 }
@@ -1296,10 +1304,12 @@ export const AccountModal: React.FC<AccountModalProps> = ({
   onWebhookSent,
   onNotify,
   supabaseSql,
+  provider,
   closeOnEscape = true,
   onClose,
 }) => {
   const t = getTranslator(lang);
+  const activeProvider: CloudProviderId = provider ?? getActiveCloudProvider();
   const [activeTab, setActiveTab] = useState<'general' | 'taxonomy' | 'data' | 'webhooks'>('general');
   const [exportingFormat, setExportingFormat] = useState<'json' | 'csv' | null>(null);
   const [exportedFeedback, setExportedFeedback] = useState<'json' | 'csv' | null>(null);
@@ -1407,16 +1417,26 @@ export const AccountModal: React.FC<AccountModalProps> = ({
   };
 
   const cfg = getLoadedConfig();
-  const baseSupabaseUrl = cfg.supabaseUrl ? cfg.supabaseUrl.replace(/\/+$/, '') : 'https://YOUR_PROJECT.supabase.co';
-  const pubKey = cfg.supabasePublishableKey || 'YOUR_SUPABASE_PUBLISHABLE_KEY';
+  const activeProfile = getProviderProfile(cfg, activeProvider);
+  const defaultBaseUrl =
+    activeProvider === 'arianet'
+      ? 'https://<project-ref>.baas.arianet.app'
+      : 'https://YOUR_PROJECT.supabase.co';
+  const defaultAnonKey =
+    activeProvider === 'arianet'
+      ? 'YOUR_ARIANET_ANON_KEY'
+      : 'YOUR_SUPABASE_PUBLISHABLE_KEY';
+  const baseProviderUrl = activeProfile.url ? activeProfile.url.replace(/\/+$/, '') : defaultBaseUrl;
+  const pubKey = activeProfile.anonKey || defaultAnonKey;
   const originUrl = typeof window !== 'undefined' ? window.location.origin : 'https://your-app.example.com';
   const sampleTokenForCurl = newlyCreatedToken?.raw_token || 'lbk_YOUR_API_TOKEN';
   const curlSnippet = cfg.bffEnabled
     ? `curl -X POST "${originUrl}/api/webhook" \\
   -H "Authorization: Bearer ${sampleTokenForCurl}" \\
+  -H "X-Cloud-Provider: ${activeProvider}" \\
   -H "Content-Type: application/json" \\
   -d '{"message":"Deploy completed on node-1","category":"Deployment","tags":["prod","webhook"],"pinned":false}'`
-    : `curl -X POST "${baseSupabaseUrl}/rest/v1/rpc/lb_ingest_webhook" \\
+    : `curl -X POST "${buildRpcEndpoint(baseProviderUrl, 'lb_ingest_webhook')}" \\
   -H "apikey: ${pubKey}" \\
   -H "Authorization: Bearer ${pubKey}" \\
   -H "Content-Type: application/json" \\
@@ -1528,7 +1548,7 @@ export const AccountModal: React.FC<AccountModalProps> = ({
               <div className="text-end">
                 <div className="text-[var(--text-muted)]">{t('storageLabel')}</div>
                 <div className="mt-0.5 font-mono text-[var(--text-primary)]">
-                  {t('supabasePostgresLabel')}
+                  {t(getProviderStorageLabelKey(activeProvider))}
                 </div>
               </div>
             </div>
