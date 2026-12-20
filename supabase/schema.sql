@@ -1,1863 +1,1862 @@
 -- =============================================================================
--- Logbook — Hardened Supabase PostgreSQL Schema & Secure RPCs
--- For existing databases, run supabase/migrations/0001_security_hardening.sql
--- followed by supabase/migrations/0002_deep_security_hardening.sql instead of
--- resetting tables. For fresh installations, run this entire script once in
--- your Supabase Project -> SQL Editor.
+-- Logbook (AALMS) — Complete Runnable Supabase / PostgreSQL Schema & RPC Setup
+-- =============================================================================
+-- Run this entire script once in: Supabase Dashboard -> SQL Editor -> New Query
+--
+-- This script is idempotent (safe to re-run on a fresh or existing project) and
+-- implements the exact `lb_*` RPC contract used by the Android client in
+-- `app/src/main/java/com/example/myapplication/data/supabase/SupabaseLogService.kt`.
+--
+-- Security architecture:
+-- 1. Zero direct table access: RLS is enabled with NO open policies on every
+--    table, and ALL direct privileges are revoked from PUBLIC, anon, and
+--    authenticated. Clients can NEVER query `/rest/v1/<table>` directly.
+-- 2. Parameterized SECURITY DEFINER RPCs with locked-down `search_path`
+--    (`pg_catalog, public, extensions`) handle all reads and writes.
+-- 3. Strict per-user isolation: every workspace RPC derives `user_id` strictly
+--    from the verified session token in `public.lb_sessions` (never from client
+--    parameters) and rejects unverified emails or pending forced password resets.
+-- 4. Password hashing uses PostgreSQL `pgcrypto` salted BCrypt
+--    (`extensions.crypt` / `gen_salt('bf', 10)`). Email OTPs are stored as
+--    64-char lowercase SHA-256 hex digests (`code_hash`) and verified with
+--    constant-time comparison. Password hashes, OTP hashes, and raw API token
+--    hashes never leave the DB.
+-- 5. Privileged account-provisioning helper RPCs (`lb_register_pending_user`,
+--    `lb_issue_email_otp`, `lb_service_clear_otp_cooldown`) are locked
+--    exclusively to `service_role` for use by the `public-auth` Edge Function.
+-- 6. Built-in PostgreSQL rate limiting (`public.lb_rate_limits`) protects login,
+--    OTP verification, and signup flows against brute-force/flooding.
 -- =============================================================================
 
-create extension if not exists pgcrypto;
+-- -----------------------------------------------------------------------------
+-- 1. Extensions
+-- -----------------------------------------------------------------------------
+CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA extensions;
 
--- Lock down schema creation & future function execution privileges
-revoke create on schema public from public, anon, authenticated;
-grant usage on schema public to anon, authenticated;
+-- -----------------------------------------------------------------------------
+-- 2. Tables
+-- -----------------------------------------------------------------------------
 
-alter default privileges in schema public
-  revoke execute on functions from public, anon, authenticated;
-
--- 1. Tables
-create table if not exists public.users (
-  id uuid primary key default gen_random_uuid(),
-  username text unique not null,
-  password_hash text not null,
-  must_change_password boolean not null default false,
-  created_at timestamptz not null default now()
+CREATE TABLE IF NOT EXISTS public.users (
+  id uuid PRIMARY KEY DEFAULT extensions.gen_random_uuid(),
+  username text NOT NULL,
+  email text,
+  password_hash text NOT NULL,
+  email_verified boolean NOT NULL DEFAULT false,
+  email_verified_at timestamp with time zone,
+  must_change_password boolean NOT NULL DEFAULT false,
+  created_at timestamp with time zone NOT NULL DEFAULT now()
 );
 
-create unique index if not exists idx_users_username_lower
-  on public.users (lower(username));
+-- Ensure columns exist if upgrading an older schema
+ALTER TABLE public.users ADD COLUMN IF NOT EXISTS email text;
+ALTER TABLE public.users ADD COLUMN IF NOT EXISTS email_verified boolean NOT NULL DEFAULT false;
+ALTER TABLE public.users ADD COLUMN IF NOT EXISTS email_verified_at timestamp with time zone;
+ALTER TABLE public.users ADD COLUMN IF NOT EXISTS must_change_password boolean NOT NULL DEFAULT false;
 
-create table if not exists public.sessions (
-  id uuid primary key default gen_random_uuid(),
-  user_id uuid not null references public.users(id) on delete cascade,
-  token_hash text unique not null,
-  expires_at timestamptz not null,
-  created_at timestamptz not null default now()
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_lower
+  ON public.users (lower(username));
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_lower
+  ON public.users (lower(email))
+  WHERE email IS NOT NULL AND length(trim(email)) > 0;
+
+CREATE TABLE IF NOT EXISTS public.lb_sessions (
+  token_hash text PRIMARY KEY,
+  user_id uuid NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
+  expires_at timestamp with time zone NOT NULL DEFAULT (now() + interval '7 days'),
+  created_at timestamp with time zone NOT NULL DEFAULT now()
 );
 
-create table if not exists public.api_tokens (
-  id uuid primary key default gen_random_uuid(),
-  user_id uuid not null references public.users(id) on delete cascade,
-  name text not null,
-  token_prefix text not null,
-  token_hash text unique not null,
-  last_used_at timestamptz,
-  created_at timestamptz not null default now()
+CREATE INDEX IF NOT EXISTS idx_lb_sessions_user_id ON public.lb_sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_lb_sessions_expires_at ON public.lb_sessions(expires_at);
+
+CREATE TABLE IF NOT EXISTS public.lb_email_otps (
+  user_id uuid PRIMARY KEY REFERENCES public.users(id) ON DELETE CASCADE,
+  email text NOT NULL,
+  code_hash text NOT NULL,
+  attempts integer NOT NULL DEFAULT 0,
+  max_attempts integer NOT NULL DEFAULT 5,
+  expires_at timestamp with time zone NOT NULL,
+  last_sent_at timestamp with time zone NOT NULL DEFAULT now(),
+  created_at timestamp with time zone NOT NULL DEFAULT now()
 );
 
-create table if not exists public.categories (
-  id uuid primary key default gen_random_uuid(),
-  user_id uuid not null references public.users(id) on delete cascade,
-  name text not null,
-  color text not null default '#3b82f6',
-  created_at timestamptz not null default now(),
-  unique (user_id, name),
-  unique (user_id, id)
-);
-
-create table if not exists public.tags (
-  id uuid primary key default gen_random_uuid(),
-  user_id uuid not null references public.users(id) on delete cascade,
-  name text not null,
-  color text not null default '#64748b',
-  created_at timestamptz not null default now(),
-  unique (user_id, name),
-  unique (user_id, id)
-);
-
-create table if not exists public.logs (
-  id uuid primary key default gen_random_uuid(),
-  user_id uuid not null references public.users(id) on delete cascade,
-  message text not null,
-  category_id uuid references public.categories(id) on delete set null,
-  pinned boolean not null default false,
-  created_at timestamptz not null default now(),
-  updated_at timestamptz not null default now(),
-  unique (user_id, id),
-  constraint logs_user_category_fkey
-    foreign key (user_id, category_id)
-    references public.categories(user_id, id)
-);
-
-do $$
-begin
-  if current_setting('server_version_num')::int >= 150000 then
-    alter table public.logs drop constraint if exists logs_user_category_fkey;
-    alter table public.logs
-      add constraint logs_user_category_fkey
-      foreign key (user_id, category_id)
-      references public.categories(user_id, id)
-      on delete set null (category_id);
-    alter table public.logs drop constraint if exists logs_category_id_fkey;
-  end if;
-end $$;
-
-create table if not exists public.log_tags (
-  user_id uuid not null references public.users(id) on delete cascade,
-  log_id uuid not null,
-  tag_id uuid not null,
-  primary key (log_id, tag_id),
-  constraint log_tags_user_log_fkey
-    foreign key (user_id, log_id)
-    references public.logs(user_id, id)
-    on delete cascade,
-  constraint log_tags_user_tag_fkey
-    foreign key (user_id, tag_id)
-    references public.tags(user_id, id)
-    on delete cascade
-);
-
-create table if not exists public.lb_rate_limits (
-  scope text not null,
-  key_hash text not null,
-  window_start timestamptz not null default now(),
-  attempts integer not null default 1,
-  primary key (scope, key_hash)
-);
-
--- Performance & cleanup indexes
-create index if not exists idx_logs_user_created on public.logs(user_id, pinned desc, created_at desc);
-create index if not exists idx_logs_user_category on public.logs(user_id, category_id);
-create index if not exists idx_categories_user on public.categories(user_id);
-create index if not exists idx_tags_user on public.tags(user_id);
-create index if not exists idx_log_tags_tag on public.log_tags(tag_id);
-create index if not exists idx_api_tokens_hash on public.api_tokens(token_hash);
-create index if not exists idx_api_tokens_user_id on public.api_tokens(user_id);
-create index if not exists idx_sessions_hash on public.sessions(token_hash);
-create index if not exists idx_sessions_expires_at on public.sessions(expires_at);
-create index if not exists idx_sessions_user_id on public.sessions(user_id);
-create index if not exists idx_rate_limits_window on public.lb_rate_limits(window_start);
-
--- 2. Lock down direct table access via Row Level Security & role revocations
-alter table public.users enable row level security;
-alter table public.sessions enable row level security;
-alter table public.api_tokens enable row level security;
-alter table public.categories enable row level security;
-alter table public.tags enable row level security;
-alter table public.logs enable row level security;
-alter table public.log_tags enable row level security;
-alter table public.lb_rate_limits enable row level security;
-
-revoke all on table public.users from public, anon, authenticated;
-revoke all on table public.sessions from public, anon, authenticated;
-revoke all on table public.api_tokens from public, anon, authenticated;
-revoke all on table public.categories from public, anon, authenticated;
-revoke all on table public.tags from public, anon, authenticated;
-revoke all on table public.logs from public, anon, authenticated;
-revoke all on table public.log_tags from public, anon, authenticated;
-revoke all on table public.lb_rate_limits from public, anon, authenticated;
-
-do $$
-declare
-  v_tbl text;
-begin
-  foreach v_tbl in array array['users', 'sessions', 'api_tokens', 'categories', 'tags', 'logs', 'log_tags', 'lb_rate_limits'] loop
-    execute format('drop policy if exists deny_direct_access on public.%I', v_tbl);
-    execute format('create policy deny_direct_access on public.%I for all to anon, authenticated using (false) with check (false)', v_tbl);
-  end loop;
-end $$;
-
--- 3. Internal helpers (NEVER exposed to PUBLIC, anon, or authenticated)
-create or replace function public.lb_hash_token(p_raw text)
-returns text
-language sql
-immutable
-strict
-set search_path = pg_catalog, public, extensions
-as $$
-  select encode(digest(convert_to(p_raw, 'UTF8'), 'sha256'), 'hex');
+-- Idempotent migration from earlier `otp_hash` column name to `code_hash`
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1
+    FROM information_schema.columns
+    WHERE table_schema = 'public'
+      AND table_name = 'lb_email_otps'
+      AND column_name = 'otp_hash'
+  ) AND NOT EXISTS (
+    SELECT 1
+    FROM information_schema.columns
+    WHERE table_schema = 'public'
+      AND table_name = 'lb_email_otps'
+      AND column_name = 'code_hash'
+  ) THEN
+    ALTER TABLE public.lb_email_otps RENAME COLUMN otp_hash TO code_hash;
+  END IF;
+END;
 $$;
 
-create or replace function public.lb_is_valid_hex_color(p_color text)
-returns boolean
-language sql
-immutable
-set search_path = pg_catalog, public
-as $$
-  select coalesce(p_color, '') ~ '^#[0-9a-fA-F]{6}$';
+CREATE INDEX IF NOT EXISTS idx_lb_email_otps_email_lower
+  ON public.lb_email_otps (lower(email));
+
+CREATE TABLE IF NOT EXISTS public.categories (
+  id uuid PRIMARY KEY DEFAULT extensions.gen_random_uuid(),
+  user_id uuid NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
+  name text NOT NULL,
+  color text NOT NULL DEFAULT '#3b82f6',
+  created_at timestamp with time zone NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_categories_user_id ON public.categories(user_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_categories_user_name_lower
+  ON public.categories (user_id, lower(name));
+
+CREATE TABLE IF NOT EXISTS public.tags (
+  id uuid PRIMARY KEY DEFAULT extensions.gen_random_uuid(),
+  user_id uuid NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
+  name text NOT NULL,
+  color text NOT NULL DEFAULT '#64748b',
+  created_at timestamp with time zone NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_tags_user_id ON public.tags(user_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_tags_user_name_lower
+  ON public.tags (user_id, lower(name));
+
+CREATE TABLE IF NOT EXISTS public.logs (
+  id uuid PRIMARY KEY DEFAULT extensions.gen_random_uuid(),
+  user_id uuid NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
+  message text NOT NULL,
+  category_id uuid REFERENCES public.categories(id) ON DELETE SET NULL,
+  pinned boolean NOT NULL DEFAULT false,
+  created_at timestamp with time zone NOT NULL DEFAULT now(),
+  updated_at timestamp with time zone NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_logs_user_id ON public.logs(user_id);
+CREATE INDEX IF NOT EXISTS idx_logs_category_id ON public.logs(category_id);
+CREATE INDEX IF NOT EXISTS idx_logs_user_pinned_created
+  ON public.logs (user_id, pinned DESC, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS public.log_tags (
+  log_id uuid NOT NULL REFERENCES public.logs(id) ON DELETE CASCADE,
+  tag_id uuid NOT NULL REFERENCES public.tags(id) ON DELETE CASCADE,
+  user_id uuid NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
+  PRIMARY KEY (log_id, tag_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_log_tags_user_id ON public.log_tags(user_id);
+CREATE INDEX IF NOT EXISTS idx_log_tags_tag_id ON public.log_tags(tag_id);
+
+CREATE TABLE IF NOT EXISTS public.lb_api_tokens (
+  id uuid PRIMARY KEY DEFAULT extensions.gen_random_uuid(),
+  user_id uuid NOT NULL REFERENCES public.users(id) ON DELETE CASCADE,
+  name text NOT NULL,
+  token_prefix text NOT NULL,
+  token_hash text NOT NULL UNIQUE,
+  last_used_at timestamp with time zone,
+  created_at timestamp with time zone NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_lb_api_tokens_user_id ON public.lb_api_tokens(user_id);
+
+CREATE TABLE IF NOT EXISTS public.lb_rate_limits (
+  bucket_key text PRIMARY KEY,
+  attempt_count integer NOT NULL DEFAULT 1,
+  window_started_at timestamp with time zone NOT NULL DEFAULT now(),
+  blocked_until timestamp with time zone
+);
+
+-- -----------------------------------------------------------------------------
+-- 3. Lock Down Direct Table Access (Zero Privileges + RLS Enabled)
+-- -----------------------------------------------------------------------------
+REVOKE ALL ON TABLE
+  public.users,
+  public.lb_sessions,
+  public.lb_email_otps,
+  public.categories,
+  public.tags,
+  public.logs,
+  public.log_tags,
+  public.lb_api_tokens,
+  public.lb_rate_limits
+FROM PUBLIC, anon, authenticated;
+
+ALTER TABLE public.users ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.lb_sessions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.lb_email_otps ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.categories ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.tags ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.logs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.log_tags ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.lb_api_tokens ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.lb_rate_limits ENABLE ROW LEVEL SECURITY;
+
+-- -----------------------------------------------------------------------------
+-- 4. Internal Helper Functions (NEVER exposed to PUBLIC/anon/authenticated)
+-- -----------------------------------------------------------------------------
+
+-- SHA-256 hex digest helper (used for storing opaque session & API token hashes)
+CREATE OR REPLACE FUNCTION public._lb_sha256_hex(p_input text)
+RETURNS text
+LANGUAGE sql
+IMMUTABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions
+AS $$
+  SELECT encode(extensions.digest(convert_to(COALESCE(p_input, ''), 'UTF8'), 'sha256'), 'hex');
 $$;
 
-create or replace function public.lb_normalize_username(p_raw text)
-returns text
-language sql
-immutable
-set search_path = pg_catalog, public
-as $$
-  select lower(trim(coalesce(p_raw, '')));
+-- Constant-time byte comparison to prevent timing side channels on hash checks
+CREATE OR REPLACE FUNCTION public._lb_constant_time_eq(p_a text, p_b text)
+RETURNS boolean
+LANGUAGE plpgsql
+IMMUTABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions
+AS $$
+DECLARE
+  v_a bytea := convert_to(COALESCE(p_a, ''), 'UTF8');
+  v_b bytea := convert_to(COALESCE(p_b, ''), 'UTF8');
+  v_len_a integer := octet_length(v_a);
+  v_len_b integer := octet_length(v_b);
+  v_diff integer := v_len_a # v_len_b;
+  v_i integer;
+BEGIN
+  IF v_len_a = 0 AND v_len_b = 0 THEN
+    RETURN true;
+  END IF;
+  FOR v_i IN 0..(GREATEST(v_len_a, v_len_b) - 1) LOOP
+    v_diff := v_diff | (
+      (CASE WHEN v_i < v_len_a THEN get_byte(v_a, v_i) ELSE 0 END) #
+      (CASE WHEN v_i < v_len_b THEN get_byte(v_b, v_i) ELSE 0 END)
+    );
+  END LOOP;
+  RETURN v_diff = 0;
+END;
 $$;
 
-create or replace function public.lb_normalize_tag(p_raw text)
-returns text
-language sql
-immutable
-set search_path = pg_catalog, public
-as $$
-  select left(
-    regexp_replace(
-      regexp_replace(
-        lower(regexp_replace(trim(coalesce(p_raw, '')), '^#+', '')),
-        '\s+',
-        '-',
-        'g'
-      ),
-      '[!"#$%&''()*+,./:;<=>?@\[\\\]^`{|}~،؛؟]+',
-      '',
-      'g'
-    ),
-    32
-  );
+-- Extract best-effort client IP from PostgREST request headers for rate limiting
+CREATE OR REPLACE FUNCTION public._lb_client_ip()
+RETURNS text
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions
+AS $$
+DECLARE
+  v_headers jsonb := '{}'::jsonb;
+  v_forwarded text;
+BEGIN
+  BEGIN
+    v_headers := COALESCE(NULLIF(current_setting('request.headers', true), '')::jsonb, '{}'::jsonb);
+  EXCEPTION WHEN OTHERS THEN
+    RETURN NULL;
+  END;
+
+  v_forwarded := NULLIF(trim(split_part(COALESCE(v_headers->>'x-forwarded-for', ''), ',', 1)), '');
+  RETURN NULLIF(lower(trim(COALESCE(
+    NULLIF(v_headers->>'cf-connecting-ip', ''),
+    v_forwarded,
+    NULLIF(v_headers->>'x-real-ip', ''),
+    ''
+  ))), '');
+END;
 $$;
 
-create or replace function public.lb_default_tag_color(p_name text)
-returns text
-language plpgsql
-immutable
-set search_path = pg_catalog, public
-as $$
-declare
-  v_palette text[] := array['#64748b', '#3b82f6', '#06b6d4', '#10b981', '#f59e0b', '#8b5cf6', '#ec4899', '#f97316'];
-  v_idx int;
-begin
-  v_idx := (abs(hashtext(coalesce(p_name, ''))) % array_length(v_palette, 1)) + 1;
-  return v_palette[v_idx];
-end;
-$$;
-
-create or replace function public.lb_hash_password(p_password text)
-returns text
-language plpgsql
-security definer
-set search_path = pg_catalog, public, extensions
-as $$
-declare
-  v_digest text;
-begin
-  v_digest := encode(digest(convert_to(p_password, 'UTF8'), 'sha256'), 'hex');
-  return 'v2:' || crypt(v_digest, gen_salt('bf', 12));
-end;
-$$;
-
-create or replace function public.lb_verify_password(p_password text, p_stored_hash text)
-returns boolean
-language plpgsql
-security definer
-set search_path = pg_catalog, public, extensions
-as $$
-declare
-  v_digest text;
-  v_bcrypt_part text;
-begin
-  if p_password is null or p_stored_hash is null or char_length(p_password) = 0 then
-    return false;
-  end if;
-
-  if left(p_stored_hash, 3) = 'v2:' then
-    v_bcrypt_part := substr(p_stored_hash, 4);
-    v_digest := encode(digest(convert_to(p_password, 'UTF8'), 'sha256'), 'hex');
-    return v_bcrypt_part = crypt(v_digest, v_bcrypt_part);
-  end if;
-
-  return p_stored_hash = crypt(p_password, p_stored_hash);
-end;
-$$;
-
-create or replace function public.lb_check_rate_limit(
-  p_scope text,
-  p_key text,
+-- Fixed-window rate limiter backed by `public.lb_rate_limits`
+CREATE OR REPLACE FUNCTION public._lb_check_rate_limit(
+  p_bucket_key text,
   p_max_attempts integer,
-  p_window_seconds integer
+  p_window interval
 )
-returns void
-language plpgsql
-security definer
-set search_path = pg_catalog, public, extensions
-as $$
-declare
-  v_key_hash text := public.lb_hash_token(coalesce(p_scope, '') || ':' || coalesce(p_key, ''));
-  v_now timestamptz := now();
-  v_attempts integer;
-begin
-  insert into public.lb_rate_limits (scope, key_hash, window_start, attempts)
-  values (p_scope, v_key_hash, v_now, 1)
-  on conflict (scope, key_hash) do update
-  set
-    attempts = case
-      when public.lb_rate_limits.window_start + make_interval(secs => p_window_seconds) <= v_now then 1
-      else public.lb_rate_limits.attempts + 1
-    end,
-    window_start = case
-      when public.lb_rate_limits.window_start + make_interval(secs => p_window_seconds) <= v_now then v_now
-      else public.lb_rate_limits.window_start
-    end
-  returning attempts into v_attempts;
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions
+AS $$
+DECLARE
+  v_now timestamp with time zone := now();
+  v_row record;
+BEGIN
+  IF p_bucket_key IS NULL OR length(trim(p_bucket_key)) = 0 THEN
+    RETURN;
+  END IF;
 
-  if v_attempts > p_max_attempts then
-    raise exception 'RATE_LIMITED: Too many requests. Please try again later.';
-  end if;
-end;
+  DELETE FROM public.lb_rate_limits
+  WHERE window_started_at < v_now - interval '24 hours'
+    AND (blocked_until IS NULL OR blocked_until < v_now);
+
+  PERFORM pg_advisory_xact_lock(hashtext('lb_rl:' || p_bucket_key));
+
+  SELECT rl.attempt_count, rl.window_started_at, rl.blocked_until
+  INTO v_row
+  FROM public.lb_rate_limits rl
+  WHERE rl.bucket_key = p_bucket_key;
+
+  IF FOUND AND v_row.blocked_until IS NOT NULL AND v_row.blocked_until > v_now THEN
+    RAISE EXCEPTION 'RATE_LIMITED: Too many attempts. Please try again later.'
+      USING ERRCODE = 'P0001';
+  END IF;
+
+  IF NOT FOUND OR v_row.window_started_at + p_window <= v_now THEN
+    INSERT INTO public.lb_rate_limits (bucket_key, attempt_count, window_started_at, blocked_until)
+    VALUES (p_bucket_key, 1, v_now, NULL)
+    ON CONFLICT (bucket_key) DO UPDATE
+    SET attempt_count = 1,
+        window_started_at = v_now,
+        blocked_until = NULL;
+  ELSIF v_row.attempt_count >= p_max_attempts THEN
+    UPDATE public.lb_rate_limits
+    SET attempt_count = v_row.attempt_count + 1,
+        blocked_until = v_now + p_window
+    WHERE bucket_key = p_bucket_key;
+
+    RAISE EXCEPTION 'RATE_LIMITED: Too many attempts. Please try again later.'
+      USING ERRCODE = 'P0001';
+  ELSE
+    UPDATE public.lb_rate_limits
+    SET attempt_count = v_row.attempt_count + 1
+    WHERE bucket_key = p_bucket_key;
+  END IF;
+END;
 $$;
 
-create or replace function public.lb_cleanup_expired_sessions(p_batch_size integer default 1000)
-returns integer
-language plpgsql
-security definer
-set search_path = pg_catalog, public
-as $$
-declare
-  v_limit int := least(10000, greatest(1, coalesce(p_batch_size, 1000)));
-  v_deleted int := 0;
-begin
-  delete from public.sessions
-  where id in (
-    select id
-    from public.sessions
-    where expires_at <= now()
-    order by expires_at asc
-    limit v_limit
-  );
-  get diagnostics v_deleted = row_count;
+-- Verify password against stored BCrypt hash ($2a$/$2b$/$2y$)
+CREATE OR REPLACE FUNCTION public._lb_verify_password(p_plain text, p_hash text)
+RETURNS boolean
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions
+AS $$
+DECLARE
+  v_trimmed text;
+  v_norm text;
+BEGIN
+  IF p_plain IS NULL OR p_hash IS NULL OR length(trim(p_hash)) = 0 THEN
+    RETURN false;
+  END IF;
 
-  delete from public.lb_rate_limits
-  where window_start < now() - interval '24 hours';
+  v_trimmed := trim(p_hash);
+  IF v_trimmed ~ '^\$2[aby]\$' THEN
+    v_norm := regexp_replace(v_trimmed, '^\$2[by]\$', '$2a$');
+    RETURN extensions.crypt(p_plain, v_norm) = v_norm;
+  END IF;
 
-  return v_deleted;
-end;
+  RETURN false;
+END;
 $$;
 
-create or replace function public.lb_require_session(p_token text)
-returns uuid
-language plpgsql
-security definer
-set search_path = pg_catalog, public, extensions
-as $$
-declare
-  v_trimmed text := trim(coalesce(p_token, ''));
+-- Issue a 256-bit CSPRNG session token; only its SHA-256 hash is stored in DB
+CREATE OR REPLACE FUNCTION public._lb_create_session(p_user_id uuid)
+RETURNS text
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions
+AS $$
+DECLARE
+  v_raw_token text;
+BEGIN
+  DELETE FROM public.lb_sessions WHERE expires_at <= now();
+
+  v_raw_token := 'lbs_' || encode(extensions.gen_random_bytes(32), 'hex');
+  INSERT INTO public.lb_sessions (token_hash, user_id, expires_at)
+  VALUES (public._lb_sha256_hex(v_raw_token), p_user_id, now() + interval '7 days');
+
+  RETURN v_raw_token;
+END;
+$$;
+
+-- Verify session token and return the authenticated user row.
+-- When p_require_password_updated = true, blocks workspace access until forced password change completes.
+CREATE OR REPLACE FUNCTION public._lb_require_session(
+  p_token text,
+  p_require_password_updated boolean DEFAULT true
+)
+RETURNS public.users
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions
+AS $$
+DECLARE
   v_user_id uuid;
-begin
-  if length(v_trimmed) < 16 or length(v_trimmed) > 256 or left(v_trimmed, 4) <> 'lbs_' then
-    raise exception 'UNAUTHORIZED: Missing or invalid session token';
-  end if;
+  v_user public.users%ROWTYPE;
+BEGIN
+  IF p_token IS NULL OR length(trim(p_token)) = 0 THEN
+    RAISE EXCEPTION 'UNAUTHORIZED: Missing or invalid session token' USING ERRCODE = '42501';
+  END IF;
 
-  select s.user_id into v_user_id
-  from public.sessions s
-  join public.users u on u.id = s.user_id
-  where s.token_hash = public.lb_hash_token(v_trimmed)
-    and s.expires_at > now()
-  limit 1;
+  DELETE FROM public.lb_sessions WHERE expires_at <= now();
 
-  if v_user_id is null then
-    raise exception 'UNAUTHORIZED: Session expired or invalid';
-  end if;
+  SELECT s.user_id INTO v_user_id
+  FROM public.lb_sessions s
+  WHERE s.token_hash = public._lb_sha256_hex(trim(p_token))
+    AND s.expires_at > now()
+  LIMIT 1;
 
-  return v_user_id;
-end;
+  IF v_user_id IS NULL THEN
+    RAISE EXCEPTION 'UNAUTHORIZED: Session expired' USING ERRCODE = '42501';
+  END IF;
+
+  SELECT * INTO v_user FROM public.users WHERE id = v_user_id LIMIT 1;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'UNAUTHORIZED: Account not found' USING ERRCODE = '42501';
+  END IF;
+
+  IF p_require_password_updated AND v_user.must_change_password THEN
+    RAISE EXCEPTION 'PASSWORD_CHANGE_REQUIRED: Password change is required before accessing workspace data.'
+      USING ERRCODE = 'P0001';
+  END IF;
+
+  RETURN v_user;
+END;
 $$;
 
-create or replace function public.lb_require_active_session(p_token text)
-returns uuid
-language plpgsql
-security definer
-set search_path = pg_catalog, public, extensions
-as $$
-declare
-  v_user_id uuid := public.lb_require_session(p_token);
-  v_must_change boolean;
-begin
-  select u.must_change_password into v_must_change
-  from public.users u
-  where u.id = v_user_id
-  limit 1;
-
-  if v_must_change is null then
-    raise exception 'UNAUTHORIZED: Account not found';
-  end if;
-
-  if v_must_change then
-    raise exception 'PASSWORD_CHANGE_REQUIRED: Password change is required before accessing this resource.';
-  end if;
-
-  return v_user_id;
-end;
-$$;
-
-create or replace function public.lb_hydrate_log(p_user_id uuid, p_log_id uuid)
-returns jsonb
-language sql
-security definer
-set search_path = pg_catalog, public, extensions
-as $$
-  select jsonb_build_object(
+-- Serialize a single log row (with category + tags) into the exact LbLogDto JSON shape
+CREATE OR REPLACE FUNCTION public._lb_serialize_log(p_log_id uuid, p_user_id uuid)
+RETURNS jsonb
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions
+AS $$
+  SELECT jsonb_build_object(
     'id', l.id,
     'message', l.message,
     'category_id', l.category_id,
-    'category_name', coalesce(c.name, 'Uncategorized'),
-    'category_color', coalesce(c.color, '#64748b'),
-    'tags', coalesce((
-      select jsonb_agg(
-        jsonb_build_object('id', t.id, 'name', t.name, 'color', t.color)
-        order by t.name asc
+    'category_name', c.name,
+    'category_color', c.color,
+    'tags', COALESCE((
+      SELECT jsonb_agg(
+        jsonb_build_object(
+          'id', t.id,
+          'name', t.name,
+          'color', t.color
+        ) ORDER BY lower(t.name)
       )
-      from public.log_tags lt
-      join public.tags t on t.id = lt.tag_id and t.user_id = l.user_id
-      where lt.log_id = l.id and lt.user_id = l.user_id
+      FROM public.log_tags lt
+      JOIN public.tags t ON t.id = lt.tag_id AND t.user_id = p_user_id
+      WHERE lt.log_id = l.id AND lt.user_id = p_user_id
     ), '[]'::jsonb),
     'pinned', l.pinned,
-    'created_at', l.created_at,
-    'updated_at', l.updated_at
+    'created_at', to_char(l.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+    'updated_at', to_char(l.updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
   )
-  from public.logs l
-  left join public.categories c on c.id = l.category_id and c.user_id = l.user_id
-  where l.id = p_log_id
-    and l.user_id = p_user_id;
+  FROM public.logs l
+  LEFT JOIN public.categories c ON c.id = l.category_id AND c.user_id = p_user_id
+  WHERE l.id = p_log_id AND l.user_id = p_user_id;
 $$;
 
-create or replace function public.lb_find_or_create_category(p_user_id uuid, p_name text)
-returns uuid
-language plpgsql
-security definer
-set search_path = pg_catalog, public, extensions
-as $$
-declare
-  v_clean text := left(coalesce(nullif(trim(p_name), ''), 'General'), 64);
-  v_id uuid;
-begin
-  if p_user_id is null or not exists (select 1 from public.users where id = p_user_id) then
-    raise exception 'UNAUTHORIZED: Invalid user context';
-  end if;
-
-  select id into v_id
-  from public.categories
-  where user_id = p_user_id and lower(name) = lower(v_clean)
-  limit 1;
-
-  if v_id is not null then
-    return v_id;
-  end if;
-
-  insert into public.categories (user_id, name, color)
-  values (p_user_id, v_clean, '#3b82f6')
-  on conflict (user_id, name) do update set name = excluded.name
-  returning id into v_id;
-
-  return v_id;
-end;
-$$;
-
-create or replace function public.lb_sync_log_tags(p_user_id uuid, p_log_id uuid, p_tags text[])
-returns void
-language plpgsql
-security definer
-set search_path = pg_catalog, public, extensions
-as $$
-declare
+-- Replace tags on a log by tag names (auto-creating missing tags scoped to p_user_id)
+CREATE OR REPLACE FUNCTION public._lb_replace_log_tags_by_name(
+  p_log_id uuid,
+  p_user_id uuid,
+  p_tags text[]
+)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions
+AS $$
+DECLARE
   v_raw text;
   v_clean text;
   v_tag_id uuid;
-begin
-  if p_user_id is null or not exists (
-    select 1 from public.logs where id = p_log_id and user_id = p_user_id
-  ) then
-    raise exception 'UNAUTHORIZED: Log ownership check failed';
-  end if;
+BEGIN
+  DELETE FROM public.log_tags
+  WHERE log_id = p_log_id AND user_id = p_user_id;
 
-  if p_tags is not null and coalesce(array_length(p_tags, 1), 0) > 25 then
-    raise exception 'Too many tags per log (maximum 25).';
-  end if;
+  IF p_tags IS NULL OR array_length(p_tags, 1) IS NULL THEN
+    RETURN;
+  END IF;
 
-  delete from public.log_tags where log_id = p_log_id and user_id = p_user_id;
+  FOREACH v_raw IN ARRAY p_tags LOOP
+    v_clean := trim(regexp_replace(COALESCE(v_raw, ''), '^#+', ''));
+    IF length(v_clean) = 0 OR length(v_clean) > 64 THEN
+      CONTINUE;
+    END IF;
 
-  if p_tags is null then
-    return;
-  end if;
+    SELECT id INTO v_tag_id
+    FROM public.tags
+    WHERE user_id = p_user_id AND lower(name) = lower(v_clean)
+    LIMIT 1;
 
-  foreach v_raw in array p_tags loop
-    v_clean := public.lb_normalize_tag(v_raw);
-    if length(v_clean) = 0 then
-      continue;
-    end if;
+    IF v_tag_id IS NULL THEN
+      INSERT INTO public.tags (user_id, name, color)
+      VALUES (p_user_id, v_clean, '#64748b')
+      ON CONFLICT (user_id, lower(name)) DO NOTHING
+      RETURNING id INTO v_tag_id;
 
-    select id into v_tag_id
-    from public.tags
-    where user_id = p_user_id and name = v_clean
-    limit 1;
+      IF v_tag_id IS NULL THEN
+        SELECT id INTO v_tag_id
+        FROM public.tags
+        WHERE user_id = p_user_id AND lower(name) = lower(v_clean)
+        LIMIT 1;
+      END IF;
+    END IF;
 
-    if v_tag_id is null then
-      insert into public.tags (user_id, name, color)
-      values (p_user_id, v_clean, public.lb_default_tag_color(v_clean))
-      on conflict (user_id, name) do update set name = excluded.name
-      returning id into v_tag_id;
-    end if;
-
-    insert into public.log_tags (user_id, log_id, tag_id)
-    values (p_user_id, p_log_id, v_tag_id)
-    on conflict do nothing;
-  end loop;
-end;
+    IF v_tag_id IS NOT NULL THEN
+      INSERT INTO public.log_tags (log_id, tag_id, user_id)
+      VALUES (p_log_id, v_tag_id, p_user_id)
+      ON CONFLICT (log_id, tag_id) DO NOTHING;
+    END IF;
+  END LOOP;
+END;
 $$;
 
--- 4. Authentication RPCs
-create or replace function public.lb_signup(p_username text, p_password text)
-returns jsonb
-language plpgsql
-security definer
-set search_path = pg_catalog, public, extensions
-as $$
-begin
-  raise exception 'PUBLIC_SIGNUP_DISABLED: Public registration is disabled. Accounts must be created manually by an administrator.';
-end;
+-- Optional: seed starter categories/tags for a newly verified account
+CREATE OR REPLACE FUNCTION public._lb_seed_user_defaults(p_user_id uuid)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions
+AS $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM public.categories WHERE user_id = p_user_id) THEN
+    INSERT INTO public.categories (user_id, name, color) VALUES
+      (p_user_id, 'General', '#3b82f6'),
+      (p_user_id, 'System', '#10b981'),
+      (p_user_id, 'API', '#8b5cf6')
+    ON CONFLICT (user_id, lower(name)) DO NOTHING;
+  END IF;
+END;
 $$;
 
-create or replace function public.lb_login(p_username text, p_password text)
-returns jsonb
-language plpgsql
-security definer
-set search_path = pg_catalog, public, extensions
-as $$
-declare
-  v_username text := public.lb_normalize_username(p_username);
-  v_user record;
-  v_raw_token text;
-begin
-  if char_length(v_username) = 0 or char_length(v_username) > 64 then
-    raise exception 'Invalid username or password.';
-  end if;
+-- Lock down ALL internal helpers
+REVOKE ALL ON FUNCTION public._lb_sha256_hex(text) FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION public._lb_constant_time_eq(text, text) FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION public._lb_client_ip() FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION public._lb_check_rate_limit(text, integer, interval) FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION public._lb_verify_password(text, text) FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION public._lb_create_session(uuid) FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION public._lb_require_session(text, boolean) FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION public._lb_serialize_log(uuid, uuid) FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION public._lb_replace_log_tags_by_name(uuid, uuid, text[]) FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION public._lb_seed_user_defaults(uuid) FROM PUBLIC, anon, authenticated, service_role;
 
-  perform public.lb_check_rate_limit('login', v_username, 12, 900);
+-- -----------------------------------------------------------------------------
+-- 5. Privileged Helper RPCs (service_role ONLY — called by `public-auth` Edge Function)
+-- -----------------------------------------------------------------------------
 
-  if random() < 0.02 then
-    delete from public.lb_rate_limits
-    where (scope, key_hash) in (
-      select scope, key_hash
-      from public.lb_rate_limits
-      where window_start < now() - interval '24 hours'
-      limit 50
+-- Drop superseded overloads so PostgREST resolves only the canonical signatures
+DROP FUNCTION IF EXISTS public.lb_register_pending_user(text, text, text, text, integer, integer);
+DROP FUNCTION IF EXISTS public.lb_issue_email_otp(text, text, integer, integer);
+
+-- Create an unverified user and store a SHA-256 OTP hash atomically.
+-- Enforces a 60-second internal resend cooldown without extra caller parameters.
+CREATE OR REPLACE FUNCTION public.lb_register_pending_user(
+  p_username text,
+  p_email text,
+  p_password text,
+  p_code_hash text,
+  p_ttl_minutes integer DEFAULT 10
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions
+AS $$
+DECLARE
+  v_username text := trim(COALESCE(p_username, ''));
+  v_email text := lower(trim(COALESCE(p_email, '')));
+  v_code_hash text := lower(trim(COALESCE(p_code_hash, '')));
+  v_ttl_minutes integer := LEAST(GREATEST(COALESCE(p_ttl_minutes, 10), 1), 60);
+  v_cooldown_seconds integer := 60;
+  v_existing_email public.users%ROWTYPE;
+  v_existing_user public.users%ROWTYPE;
+  v_existing_otp public.lb_email_otps%ROWTYPE;
+  v_new_user_id uuid;
+  v_expires_at timestamp with time zone;
+BEGIN
+  IF v_email !~ '^[^@\s]+@[^@\s]+\.[^@\s]+$' THEN
+    RETURN jsonb_build_object('ok', false, 'code', 'INVALID_EMAIL', 'message', 'Please enter a valid email address.');
+  END IF;
+
+  IF length(v_username) < 2 OR length(v_username) > 64 THEN
+    RETURN jsonb_build_object('ok', false, 'code', 'INVALID_USERNAME', 'message', 'Username must be between 2 and 64 characters.');
+  END IF;
+
+  IF p_password IS NULL OR length(p_password) < 6 OR length(p_password) > 128 THEN
+    RETURN jsonb_build_object('ok', false, 'code', 'INVALID_PASSWORD', 'message', 'Password must be between 6 and 128 characters.');
+  END IF;
+
+  IF v_code_hash !~ '^[0-9a-f]{64}$' THEN
+    RETURN jsonb_build_object('ok', false, 'code', 'INVALID_OTP_HASH', 'message', 'OTP hash must be a 64-character lowercase SHA-256 hex digest.');
+  END IF;
+
+  PERFORM pg_advisory_xact_lock(hashtext('lb_signup_email:' || v_email));
+  PERFORM pg_advisory_xact_lock(hashtext('lb_signup_user:' || lower(v_username)));
+
+  SELECT * INTO v_existing_email FROM public.users WHERE lower(email) = v_email LIMIT 1;
+  IF FOUND THEN
+    IF v_existing_email.email_verified THEN
+      RETURN jsonb_build_object(
+        'ok', false,
+        'code', 'EMAIL_TAKEN',
+        'message', 'An account with this email already exists.'
+      );
+    END IF;
+
+    -- Refresh pending OTP only if the internal 60-second cooldown has elapsed
+    SELECT * INTO v_existing_otp FROM public.lb_email_otps WHERE user_id = v_existing_email.id LIMIT 1;
+    IF FOUND AND v_existing_otp.last_sent_at + make_interval(secs => v_cooldown_seconds) > now() THEN
+      RETURN jsonb_build_object(
+        'ok', false,
+        'code', 'EMAIL_PENDING_VERIFICATION',
+        'verification_pending', true,
+        'email', v_email,
+        'username', v_existing_email.username,
+        'should_send', false,
+        'expires_at', v_existing_otp.expires_at,
+        'message', 'This email already has a pending verification. Enter your verification code or resend a new one.'
+      );
+    END IF;
+
+    v_expires_at := now() + make_interval(mins => v_ttl_minutes);
+    INSERT INTO public.lb_email_otps (user_id, email, code_hash, attempts, max_attempts, expires_at, last_sent_at)
+    VALUES (
+      v_existing_email.id,
+      v_email,
+      v_code_hash,
+      0,
+      5,
+      v_expires_at,
+      now()
+    )
+    ON CONFLICT (user_id) DO UPDATE
+    SET email = EXCLUDED.email,
+        code_hash = EXCLUDED.code_hash,
+        attempts = 0,
+        expires_at = EXCLUDED.expires_at,
+        last_sent_at = now();
+
+    RETURN jsonb_build_object(
+      'ok', false,
+      'code', 'EMAIL_PENDING_VERIFICATION',
+      'verification_pending', true,
+      'email', v_email,
+      'username', v_existing_email.username,
+      'should_send', true,
+      'expires_at', v_expires_at,
+      'message', 'This email already has a pending verification. Enter the code sent to your email.'
     );
-  end if;
+  END IF;
 
-  if p_password is null or char_length(p_password) = 0 or char_length(p_password) > 128 then
-    raise exception 'Invalid username or password.';
-  end if;
+  SELECT * INTO v_existing_user FROM public.users WHERE lower(username) = lower(v_username) LIMIT 1;
+  IF FOUND THEN
+    RETURN jsonb_build_object(
+      'ok', false,
+      'code', 'USERNAME_TAKEN',
+      'message', 'This username is already taken. Please choose another.'
+    );
+  END IF;
 
-  select id, username, password_hash, must_change_password into v_user
-  from public.users
-  where lower(username) = v_username
-  limit 1;
+  INSERT INTO public.users (username, email, password_hash, email_verified, must_change_password)
+  VALUES (
+    v_username,
+    v_email,
+    extensions.crypt(p_password, extensions.gen_salt('bf', 10)),
+    false,
+    false
+  )
+  RETURNING id INTO v_new_user_id;
 
-  if v_user.id is null or not public.lb_verify_password(p_password, v_user.password_hash) then
-    raise exception 'Invalid username or password.';
-  end if;
+  v_expires_at := now() + make_interval(mins => v_ttl_minutes);
+  INSERT INTO public.lb_email_otps (user_id, email, code_hash, attempts, max_attempts, expires_at, last_sent_at)
+  VALUES (
+    v_new_user_id,
+    v_email,
+    v_code_hash,
+    0,
+    5,
+    v_expires_at,
+    now()
+  );
 
-  if left(v_user.password_hash, 3) <> 'v2:' then
-    update public.users
-    set password_hash = public.lb_hash_password(p_password)
-    where id = v_user.id;
-  end if;
+  RETURN jsonb_build_object(
+    'ok', true,
+    'code', 'VERIFICATION_REQUIRED',
+    'verification_pending', true,
+    'should_send', true,
+    'user_id', v_new_user_id,
+    'email', v_email,
+    'username', v_username,
+    'expires_at', v_expires_at,
+    'message', 'Account created. Enter the 6-digit code sent to ' || v_email || '.'
+  );
+END;
+$$;
 
-  v_raw_token := 'lbs_' || encode(gen_random_bytes(32), 'hex');
-  insert into public.sessions (user_id, token_hash, expires_at)
-  values (v_user.id, public.lb_hash_token(v_raw_token), now() + interval '7 days');
+-- Issue a fresh SHA-256 OTP hash for an existing unverified account (internal 60s cooldown)
+CREATE OR REPLACE FUNCTION public.lb_issue_email_otp(
+  p_email text,
+  p_code_hash text,
+  p_ttl_minutes integer DEFAULT 10
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions
+AS $$
+DECLARE
+  v_email text := lower(trim(COALESCE(p_email, '')));
+  v_code_hash text := lower(trim(COALESCE(p_code_hash, '')));
+  v_ttl_minutes integer := LEAST(GREATEST(COALESCE(p_ttl_minutes, 10), 1), 60);
+  v_cooldown_seconds integer := 60;
+  v_user public.users%ROWTYPE;
+  v_existing_otp public.lb_email_otps%ROWTYPE;
+  v_remaining_secs integer;
+  v_expires_at timestamp with time zone;
+BEGIN
+  IF v_email !~ '^[^@\s]+@[^@\s]+\.[^@\s]+$' THEN
+    RETURN jsonb_build_object(
+      'ok', false,
+      'should_send', false,
+      'code', 'INVALID_EMAIL',
+      'message', 'Please enter a valid email address.'
+    );
+  END IF;
 
-  return jsonb_build_object(
-    'token', v_raw_token,
+  IF v_code_hash !~ '^[0-9a-f]{64}$' THEN
+    RETURN jsonb_build_object(
+      'ok', false,
+      'should_send', false,
+      'code', 'INVALID_OTP_HASH',
+      'message', 'OTP hash must be a 64-character lowercase SHA-256 hex digest.'
+    );
+  END IF;
+
+  SELECT * INTO v_user FROM public.users WHERE lower(email) = v_email LIMIT 1;
+  IF NOT FOUND OR v_user.email_verified THEN
+    -- Non-enumerating: do not leak account existence or verification status
+    RETURN jsonb_build_object(
+      'ok', true,
+      'should_send', false,
+      'username', NULL,
+      'email', v_email,
+      'expires_at', NULL
+    );
+  END IF;
+
+  SELECT * INTO v_existing_otp FROM public.lb_email_otps WHERE user_id = v_user.id LIMIT 1;
+  IF FOUND THEN
+    v_remaining_secs := ceil(
+      extract(epoch FROM (
+        (v_existing_otp.last_sent_at + make_interval(secs => v_cooldown_seconds)) - now()
+      ))
+    )::integer;
+    IF v_remaining_secs > 0 THEN
+      RETURN jsonb_build_object(
+        'ok', false,
+        'should_send', false,
+        'code', 'OTP_COOLDOWN',
+        'retry_after_seconds', v_remaining_secs,
+        'message', 'Please wait ' || v_remaining_secs || ' seconds before requesting another code.'
+      );
+    END IF;
+  END IF;
+
+  v_expires_at := now() + make_interval(mins => v_ttl_minutes);
+  INSERT INTO public.lb_email_otps (user_id, email, code_hash, attempts, max_attempts, expires_at, last_sent_at)
+  VALUES (
+    v_user.id,
+    v_email,
+    v_code_hash,
+    0,
+    5,
+    v_expires_at,
+    now()
+  )
+  ON CONFLICT (user_id) DO UPDATE
+  SET email = EXCLUDED.email,
+      code_hash = EXCLUDED.code_hash,
+      attempts = 0,
+      expires_at = EXCLUDED.expires_at,
+      last_sent_at = now();
+
+  RETURN jsonb_build_object(
+    'ok', true,
+    'should_send', true,
+    'username', v_user.username,
+    'email', v_email,
+    'expires_at', v_expires_at
+  );
+END;
+$$;
+
+-- Allow immediate retry if the email provider failed during signup/resend
+CREATE OR REPLACE FUNCTION public.lb_service_clear_otp_cooldown(p_email text)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions
+AS $$
+BEGIN
+  UPDATE public.lb_email_otps
+  SET last_sent_at = now() - interval '10 minutes'
+  WHERE lower(email) = lower(trim(COALESCE(p_email, '')));
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.lb_register_pending_user(text, text, text, text, integer) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.lb_issue_email_otp(text, text, integer) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.lb_service_clear_otp_cooldown(text) FROM PUBLIC, anon, authenticated;
+
+GRANT EXECUTE ON FUNCTION public.lb_register_pending_user(text, text, text, text, integer) TO service_role;
+GRANT EXECUTE ON FUNCTION public.lb_issue_email_otp(text, text, integer) TO service_role;
+GRANT EXECUTE ON FUNCTION public.lb_service_clear_otp_cooldown(text) TO service_role;
+
+-- -----------------------------------------------------------------------------
+-- 6. Public Auth & Session RPCs (callable by `anon` / `authenticated`)
+-- -----------------------------------------------------------------------------
+
+-- Login with username OR email
+CREATE OR REPLACE FUNCTION public.lb_login(p_username text, p_password text)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions
+AS $$
+DECLARE
+  v_clean text := trim(COALESCE(p_username, ''));
+  v_ip text := public._lb_client_ip();
+  v_user public.users%ROWTYPE;
+  v_token text;
+BEGIN
+  IF v_ip IS NOT NULL THEN
+    PERFORM public._lb_check_rate_limit('login:ip:' || v_ip, 20, interval '10 minutes');
+  END IF;
+  IF length(v_clean) > 0 THEN
+    PERFORM public._lb_check_rate_limit('login:id:' || lower(v_clean), 10, interval '10 minutes');
+  END IF;
+
+  IF v_clean = '' OR p_password IS NULL OR p_password = '' THEN
+    RAISE EXCEPTION 'Invalid username or password' USING ERRCODE = 'P0001';
+  END IF;
+
+  SELECT * INTO v_user
+  FROM public.users u
+  WHERE lower(u.username) = lower(v_clean)
+     OR (u.email IS NOT NULL AND lower(u.email) = lower(v_clean))
+  ORDER BY (lower(u.username) = lower(v_clean)) DESC
+  LIMIT 1;
+
+  IF NOT FOUND OR NOT public._lb_verify_password(p_password, v_user.password_hash) THEN
+    RAISE EXCEPTION 'Invalid username or password' USING ERRCODE = 'P0001';
+  END IF;
+
+  IF NOT v_user.email_verified THEN
+    RAISE EXCEPTION 'EMAIL_NOT_VERIFIED: Please verify your email before signing in.'
+      USING ERRCODE = 'P0001';
+  END IF;
+
+  -- Clear identifier rate-limit bucket on successful authentication
+  DELETE FROM public.lb_rate_limits WHERE bucket_key = 'login:id:' || lower(v_clean);
+
+  v_token := public._lb_create_session(v_user.id);
+
+  RETURN jsonb_build_object(
+    'token', v_token,
     'user', jsonb_build_object(
       'id', v_user.id,
       'username', v_user.username,
-      'must_change_password', coalesce(v_user.must_change_password, false)
+      'must_change_password', v_user.must_change_password
     )
   );
-end;
+END;
 $$;
 
-create or replace function public.lb_logout(p_token text)
-returns boolean
-language plpgsql
-security definer
-set search_path = pg_catalog, public, extensions
-as $$
-declare
-  v_trimmed text := trim(coalesce(p_token, ''));
-begin
-  if length(v_trimmed) = 0 or length(v_trimmed) > 256 then
-    return true;
-  end if;
-  delete from public.sessions where token_hash = public.lb_hash_token(v_trimmed);
-  return true;
-end;
-$$;
+-- Verify 6-digit email OTP against stored lowercase SHA-256 hex `code_hash`
+CREATE OR REPLACE FUNCTION public.lb_verify_email(p_email text, p_code text)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions
+AS $$
+DECLARE
+  v_email text := lower(trim(COALESCE(p_email, '')));
+  v_code text := trim(COALESCE(p_code, ''));
+  v_code_hash text;
+  v_ip text := public._lb_client_ip();
+  v_user public.users%ROWTYPE;
+  v_otp public.lb_email_otps%ROWTYPE;
+BEGIN
+  IF v_ip IS NOT NULL THEN
+    PERFORM public._lb_check_rate_limit('verify:ip:' || v_ip, 20, interval '10 minutes');
+  END IF;
+  IF length(v_email) > 0 THEN
+    PERFORM public._lb_check_rate_limit('verify:email:' || v_email, 15, interval '10 minutes');
+  END IF;
 
-create or replace function public.lb_me(p_token text)
-returns jsonb
-language plpgsql
-security definer
-set search_path = pg_catalog, public, extensions
-as $$
-declare
-  v_user_id uuid := public.lb_require_session(p_token);
-  v_user record;
-begin
-  select username, must_change_password into v_user
-  from public.users
-  where id = v_user_id
-  limit 1;
+  IF v_email !~ '^[^@\s]+@[^@\s]+\.[^@\s]+$' OR v_code !~ '^[0-9]{6}$' THEN
+    RETURN jsonb_build_object(
+      'ok', false,
+      'verified', false,
+      'code', 'INVALID_OTP',
+      'message', 'Invalid verification code. Please check the 6-digit code and try again.'
+    );
+  END IF;
 
-  if v_user.username is null then
-    raise exception 'UNAUTHORIZED: Account not found';
-  end if;
+  SELECT * INTO v_user FROM public.users WHERE lower(email) = v_email LIMIT 1;
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object(
+      'ok', false,
+      'verified', false,
+      'code', 'INVALID_OTP',
+      'message', 'Invalid verification code. Please check the 6-digit code and try again.'
+    );
+  END IF;
 
-  update public.sessions
-  set expires_at = now() + interval '7 days'
-  where token_hash = public.lb_hash_token(trim(p_token))
-    and expires_at < now() + interval '4 days';
+  IF v_user.email_verified THEN
+    RETURN jsonb_build_object(
+      'ok', true,
+      'verified', true,
+      'code', 'ALREADY_VERIFIED',
+      'message', 'Email verified! You can now sign in.'
+    );
+  END IF;
 
-  return jsonb_build_object(
-    'id', v_user_id,
-    'username', v_user.username,
-    'must_change_password', coalesce(v_user.must_change_password, false)
+  SELECT * INTO v_otp FROM public.lb_email_otps WHERE user_id = v_user.id FOR UPDATE;
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object(
+      'ok', false,
+      'verified', false,
+      'code', 'OTP_EXPIRED',
+      'message', 'Verification code has expired. Please request a new one.'
+    );
+  END IF;
+
+  IF v_otp.attempts >= v_otp.max_attempts THEN
+    RETURN jsonb_build_object(
+      'ok', false,
+      'verified', false,
+      'code', 'OTP_LOCKED',
+      'message', 'Too many failed verification attempts. Please request a new code.'
+    );
+  END IF;
+
+  IF v_otp.expires_at <= now() THEN
+    RETURN jsonb_build_object(
+      'ok', false,
+      'verified', false,
+      'code', 'OTP_EXPIRED',
+      'message', 'Verification code has expired. Please request a new one.'
+    );
+  END IF;
+
+  v_code_hash := encode(extensions.digest(convert_to(v_code, 'UTF8'), 'sha256'), 'hex');
+  IF NOT public._lb_constant_time_eq(v_code_hash, lower(v_otp.code_hash)) THEN
+    UPDATE public.lb_email_otps SET attempts = attempts + 1 WHERE user_id = v_user.id;
+    IF v_otp.attempts + 1 >= v_otp.max_attempts THEN
+      RETURN jsonb_build_object(
+        'ok', false,
+        'verified', false,
+        'code', 'OTP_LOCKED',
+        'message', 'Too many failed verification attempts. Please request a new code.'
+      );
+    END IF;
+    RETURN jsonb_build_object(
+      'ok', false,
+      'verified', false,
+      'code', 'INVALID_OTP',
+      'message', 'Invalid verification code. Please check the 6-digit code and try again.'
+    );
+  END IF;
+
+  UPDATE public.users
+  SET email_verified = true,
+      email_verified_at = now()
+  WHERE id = v_user.id;
+
+  DELETE FROM public.lb_email_otps WHERE user_id = v_user.id;
+  DELETE FROM public.lb_rate_limits WHERE bucket_key = 'verify:email:' || v_email;
+  PERFORM public._lb_seed_user_defaults(v_user.id);
+
+  RETURN jsonb_build_object(
+    'ok', true,
+    'verified', true,
+    'code', 'EMAIL_VERIFIED',
+    'message', 'Email verified successfully. You may now sign in.'
   );
-end;
+END;
 $$;
 
-create or replace function public.lb_change_password(
+-- Current session profile (allowed even when must_change_password = true)
+CREATE OR REPLACE FUNCTION public.lb_me(p_token text)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions
+AS $$
+DECLARE
+  v_user public.users%ROWTYPE;
+BEGIN
+  v_user := public._lb_require_session(p_token, false);
+  RETURN jsonb_build_object(
+    'id', v_user.id,
+    'username', v_user.username,
+    'must_change_password', v_user.must_change_password
+  );
+END;
+$$;
+
+-- Logout (revokes session token hash)
+CREATE OR REPLACE FUNCTION public.lb_logout(p_token text)
+RETURNS boolean
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions
+AS $$
+BEGIN
+  IF p_token IS NOT NULL AND length(trim(p_token)) > 0 THEN
+    DELETE FROM public.lb_sessions
+    WHERE token_hash = public._lb_sha256_hex(trim(p_token));
+  END IF;
+  RETURN true;
+END;
+$$;
+
+-- Change own password, revoke old sessions, clear must_change_password, and rotate token
+CREATE OR REPLACE FUNCTION public.lb_change_password(
   p_token text,
   p_current_password text,
   p_new_password text
 )
-returns jsonb
-language plpgsql
-security definer
-set search_path = pg_catalog, public, extensions
-as $$
-declare
-  v_user_id uuid := public.lb_require_session(p_token);
-  v_user record;
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions
+AS $$
+DECLARE
+  v_user public.users%ROWTYPE;
   v_new_token text;
-begin
-  perform public.lb_check_rate_limit('change_pw', v_user_id::text, 8, 900);
+BEGIN
+  v_user := public._lb_require_session(p_token, false);
 
-  if p_new_password is null or char_length(p_new_password) < 6 or char_length(p_new_password) > 128 then
-    raise exception 'New password must be between 6 and 128 characters.';
-  end if;
+  IF p_new_password IS NULL OR length(p_new_password) < 6 OR length(p_new_password) > 128 THEN
+    RETURN jsonb_build_object('ok', false);
+  END IF;
 
-  if p_current_password is null or char_length(p_current_password) = 0 or char_length(p_current_password) > 128 then
-    raise exception 'Current password is incorrect.';
-  end if;
+  IF NOT public._lb_verify_password(p_current_password, v_user.password_hash) THEN
+    RETURN jsonb_build_object('ok', false);
+  END IF;
 
-  select username, password_hash into v_user
-  from public.users
-  where id = v_user_id
-  limit 1;
+  UPDATE public.users
+  SET password_hash = extensions.crypt(p_new_password, extensions.gen_salt('bf', 10)),
+      must_change_password = false
+  WHERE id = v_user.id;
 
-  if v_user.password_hash is null or not public.lb_verify_password(p_current_password, v_user.password_hash) then
-    raise exception 'Current password is incorrect.';
-  end if;
+  DELETE FROM public.lb_sessions WHERE user_id = v_user.id;
+  v_new_token := public._lb_create_session(v_user.id);
 
-  update public.users
-  set
-    password_hash = public.lb_hash_password(p_new_password),
-    must_change_password = false
-  where id = v_user_id;
-
-  delete from public.sessions where user_id = v_user_id;
-
-  v_new_token := 'lbs_' || encode(gen_random_bytes(32), 'hex');
-  insert into public.sessions (user_id, token_hash, expires_at)
-  values (v_user_id, public.lb_hash_token(v_new_token), now() + interval '7 days');
-
-  return jsonb_build_object(
+  RETURN jsonb_build_object(
     'ok', true,
     'token', v_new_token,
     'user', jsonb_build_object(
-      'id', v_user_id,
+      'id', v_user.id,
       'username', v_user.username,
       'must_change_password', false
     )
   );
-end;
+END;
 $$;
 
--- 5. Paginated Workspace Snapshot & Export RPCs
-create or replace function public.lb_get_workspace(
+-- Permanently delete the authenticated user's account and all cascading data
+CREATE OR REPLACE FUNCTION public.lb_delete_account(
   p_token text,
-  p_page integer default 1,
-  p_page_size integer default 20,
-  p_q text default '',
-  p_category_id uuid default null,
-  p_tags text[] default '{}',
-  p_tag_match_mode text default 'any',
-  p_date_from date default null,
-  p_pinned_only boolean default false
+  p_current_password text
 )
-returns jsonb
-language plpgsql
-security definer
-set search_path = pg_catalog, public, extensions
-as $$
-declare
-  v_user_id uuid := public.lb_require_active_session(p_token);
-  v_page int := greatest(1, coalesce(p_page, 1));
-  v_page_size int := least(100, greatest(1, coalesce(p_page_size, 20)));
-  v_offset int := (greatest(1, coalesce(p_page, 1)) - 1) * least(100, greatest(1, coalesce(p_page_size, 20)));
-  v_q text := trim(coalesce(p_q, ''));
-  v_mode text := case when lower(coalesce(p_tag_match_mode, 'any')) = 'all' then 'all' else 'any' end;
-  v_selected_tags text[];
-  v_total_count int := 0;
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions
+AS $$
+DECLARE
+  v_user public.users%ROWTYPE;
+BEGIN
+  v_user := public._lb_require_session(p_token, false);
+
+  IF p_current_password IS NULL OR length(p_current_password) = 0 THEN
+    RETURN jsonb_build_object(
+      'ok', false,
+      'code', 'INVALID_PASSWORD',
+      'message', 'Current password is required.'
+    );
+  END IF;
+
+  IF NOT public._lb_verify_password(p_current_password, v_user.password_hash) THEN
+    RETURN jsonb_build_object(
+      'ok', false,
+      'code', 'INVALID_PASSWORD',
+      'message', 'Current password is incorrect.'
+    );
+  END IF;
+
+  DELETE FROM public.users WHERE id = v_user.id;
+
+  RETURN jsonb_build_object(
+    'ok', true,
+    'message', 'Account permanently deleted.'
+  );
+END;
+$$;
+
+-- -----------------------------------------------------------------------------
+-- 7. Workspace, Categories, Tags, Logs, Import/Export & API Tokens RPCs
+-- -----------------------------------------------------------------------------
+
+CREATE OR REPLACE FUNCTION public.lb_get_workspace(
+  p_token text,
+  p_page integer DEFAULT 1,
+  p_page_size integer DEFAULT 20
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions
+AS $$
+DECLARE
+  v_user public.users%ROWTYPE;
+  v_page integer := GREATEST(COALESCE(p_page, 1), 1);
+  v_page_size integer := LEAST(GREATEST(COALESCE(p_page_size, 20), 1), 500);
+  v_offset integer := (v_page - 1) * v_page_size;
+  v_total_logs integer;
+  v_pinned_logs integer;
+  v_total_categories integer;
+  v_total_tags integer;
   v_categories jsonb;
   v_tags jsonb;
   v_logs jsonb;
-  v_stats jsonb;
-begin
-  perform public.lb_check_rate_limit('workspace', v_user_id::text, 240, 60);
+  v_by_category jsonb;
+  v_by_tag jsonb;
+  v_by_day jsonb;
+BEGIN
+  v_user := public._lb_require_session(p_token, true);
 
-  if char_length(v_q) > 200 then
-    raise exception 'Search query is too long (maximum 200 characters).';
-  end if;
+  SELECT count(*)::integer, count(*) FILTER (WHERE pinned)::integer
+  INTO v_total_logs, v_pinned_logs
+  FROM public.logs WHERE user_id = v_user.id;
 
-  if p_tags is not null and coalesce(array_length(p_tags, 1), 0) > 25 then
-    raise exception 'Too many filter tags (maximum 25).';
-  end if;
+  SELECT count(*)::integer INTO v_total_categories FROM public.categories WHERE user_id = v_user.id;
+  SELECT count(*)::integer INTO v_total_tags FROM public.tags WHERE user_id = v_user.id;
 
-  select coalesce(array_agg(distinct public.lb_normalize_tag(x)), '{}')
-  into v_selected_tags
-  from unnest(coalesce(p_tags, '{}')) as x
-  where length(public.lb_normalize_tag(x)) > 0;
-
-  with cat_counts as (
-    select category_id, count(*)::int as cnt
-    from public.logs
-    where user_id = v_user_id and category_id is not null
-    group by category_id
-  )
-  select coalesce(jsonb_agg(
+  SELECT COALESCE(jsonb_agg(
     jsonb_build_object(
       'id', c.id,
       'name', c.name,
       'color', c.color,
-      'created_at', c.created_at,
-      'log_count', coalesce(cc.cnt, 0)
-    ) order by c.name asc
+      'created_at', to_char(c.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+      'log_count', COALESCE(lc.cnt, 0)
+    ) ORDER BY lower(c.name)
   ), '[]'::jsonb)
-  into v_categories
-  from public.categories c
-  left join cat_counts cc on cc.category_id = c.id
-  where c.user_id = v_user_id;
+  INTO v_categories
+  FROM public.categories c
+  LEFT JOIN (
+    SELECT category_id, count(*)::integer AS cnt
+    FROM public.logs
+    WHERE user_id = v_user.id AND category_id IS NOT NULL
+    GROUP BY category_id
+  ) lc ON lc.category_id = c.id
+  WHERE c.user_id = v_user.id;
 
-  with tag_counts as (
-    select lt.tag_id, count(*)::int as cnt
-    from public.log_tags lt
-    where lt.user_id = v_user_id
-    group by lt.tag_id
-  )
-  select coalesce(jsonb_agg(
+  SELECT COALESCE(jsonb_agg(
     jsonb_build_object(
       'id', t.id,
       'name', t.name,
       'color', t.color,
-      'created_at', t.created_at,
-      'usage_count', coalesce(tc.cnt, 0)
-    ) order by t.name asc
+      'created_at', to_char(t.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+      'usage_count', COALESCE(tc.cnt, 0)
+    ) ORDER BY lower(t.name)
   ), '[]'::jsonb)
-  into v_tags
-  from public.tags t
-  left join tag_counts tc on tc.tag_id = t.id
-  where t.user_id = v_user_id;
+  INTO v_tags
+  FROM public.tags t
+  LEFT JOIN (
+    SELECT tag_id, count(*)::integer AS cnt
+    FROM public.log_tags
+    WHERE user_id = v_user.id
+    GROUP BY tag_id
+  ) tc ON tc.tag_id = t.id
+  WHERE t.user_id = v_user.id;
 
-  with filtered_logs as (
-    select l.id, l.message, l.category_id, l.pinned, l.created_at, l.updated_at,
-           c.name as cat_name, c.color as cat_color
-    from public.logs l
-    left join public.categories c on c.id = l.category_id and c.user_id = l.user_id
-    where l.user_id = v_user_id
-      and (not coalesce(p_pinned_only, false) or l.pinned = true)
-      and (p_category_id is null or l.category_id = p_category_id)
-      and (p_date_from is null or l.created_at >= p_date_from::timestamptz)
-      and (
-        v_q = ''
-        or l.message ilike '%' || replace(replace(replace(v_q, '\', '\\'), '%', '\%'), '_', '\_') || '%' escape '\'
-        or coalesce(c.name, '') ilike '%' || replace(replace(replace(v_q, '\', '\\'), '%', '\%'), '_', '\_') || '%' escape '\'
-        or exists (
-          select 1
-          from public.log_tags ltq
-          join public.tags tq on tq.id = ltq.tag_id and tq.user_id = v_user_id
-          where ltq.log_id = l.id
-            and ltq.user_id = v_user_id
-            and tq.name ilike '%' || replace(replace(replace(v_q, '\', '\\'), '%', '\%'), '_', '\_') || '%' escape '\'
-        )
-      )
-      and (
-        coalesce(array_length(v_selected_tags, 1), 0) = 0
-        or (
-          v_mode = 'any' and exists (
-            select 1
-            from public.log_tags lta
-            join public.tags ta on ta.id = lta.tag_id and ta.user_id = v_user_id
-            where lta.log_id = l.id
-              and lta.user_id = v_user_id
-              and ta.name = any(v_selected_tags)
-          )
-        )
-        or (
-          v_mode = 'all' and (
-            select count(distinct ta.name)
-            from public.log_tags lta
-            join public.tags ta on ta.id = lta.tag_id and ta.user_id = v_user_id
-            where lta.log_id = l.id
-              and lta.user_id = v_user_id
-              and ta.name = any(v_selected_tags)
-          ) = array_length(v_selected_tags, 1)
-        )
-      )
-  ),
-  paged as (
-    select *
-    from filtered_logs
-    order by pinned desc, created_at desc, id desc
-    limit v_page_size
-    offset v_offset
-  ),
-  paged_tags as (
-    select lt.log_id,
-      jsonb_agg(jsonb_build_object('id', t.id, 'name', t.name, 'color', t.color) order by t.name asc) as tags_json
-    from public.log_tags lt
-    join paged p on p.id = lt.log_id
-    join public.tags t on t.id = lt.tag_id and t.user_id = v_user_id
-    where lt.user_id = v_user_id
-    group by lt.log_id
-  )
-  select
-    (select count(*)::int from filtered_logs),
-    coalesce((
-      select jsonb_agg(
-        jsonb_build_object(
-          'id', p.id,
-          'message', p.message,
-          'category_id', p.category_id,
-          'category_name', coalesce(p.cat_name, 'Uncategorized'),
-          'category_color', coalesce(p.cat_color, '#64748b'),
-          'tags', coalesce(pt.tags_json, '[]'::jsonb),
-          'pinned', p.pinned,
-          'created_at', p.created_at,
-          'updated_at', p.updated_at
-        ) order by p.pinned desc, p.created_at desc, p.id desc
-      )
-      from paged p
-      left join paged_tags pt on pt.log_id = p.id
-    ), '[]'::jsonb)
-  into v_total_count, v_logs;
+  SELECT COALESCE(jsonb_agg(public._lb_serialize_log(sub.id, v_user.id)), '[]'::jsonb)
+  INTO v_logs
+  FROM (
+    SELECT l.id
+    FROM public.logs l
+    WHERE l.user_id = v_user.id
+    ORDER BY l.pinned DESC, l.created_at DESC, l.id DESC
+    LIMIT v_page_size OFFSET v_offset
+  ) sub;
 
-  with totals as (
-    select
-      count(*)::int as total_logs,
-      count(*) filter (where pinned)::int as pinned_logs
-    from public.logs
-    where user_id = v_user_id
-  ),
-  cat_stats as (
-    select
-      coalesce(l.category_id::text, '__uncategorized__') as category_id,
-      coalesce(c.name, 'Uncategorized') as category_name,
-      coalesce(c.color, '#64748b') as category_color,
-      count(*)::int as cnt
-    from public.logs l
-    left join public.categories c on c.id = l.category_id and c.user_id = l.user_id
-    where l.user_id = v_user_id
-    group by coalesce(l.category_id::text, '__uncategorized__'), coalesce(c.name, 'Uncategorized'), coalesce(c.color, '#64748b')
-    order by cnt desc
-  ),
-  tag_stats as (
-    select
-      t.id as tag_id,
-      t.name as tag_name,
-      t.color as tag_color,
-      count(*)::int as cnt
-    from public.log_tags lt
-    join public.tags t on t.id = lt.tag_id and t.user_id = v_user_id
-    where lt.user_id = v_user_id
-    group by t.id, t.name, t.color
-    order by cnt desc
-  ),
-  days as (
-    select generate_series(
-      (current_date - interval '29 days')::date,
-      current_date,
-      interval '1 day'
-    )::date as d
-  ),
-  day_counts as (
-    select (created_at at time zone 'UTC')::date as d, count(*)::int as cnt
-    from public.logs
-    where user_id = v_user_id
-      and created_at >= (current_date - interval '29 days')::timestamptz
-    group by 1
-  ),
-  day_stats as (
-    select to_char(days.d, 'YYYY-MM-DD') as day, coalesce(dc.cnt, 0)::int as cnt
-    from days
-    left join day_counts dc on dc.d = days.d
-    order by days.d asc
-  )
-  select jsonb_build_object(
-    'total_logs', (select total_logs from totals),
-    'pinned_logs', (select pinned_logs from totals),
-    'total_categories', (select count(*)::int from public.categories where user_id = v_user_id),
-    'total_tags', (select count(*)::int from tag_stats),
-    'by_category', coalesce((select jsonb_agg(jsonb_build_object('category_id', category_id, 'category_name', category_name, 'category_color', category_color, 'count', cnt)) from cat_stats), '[]'::jsonb),
-    'by_tag', coalesce((select jsonb_agg(jsonb_build_object('tag_id', tag_id, 'tag_name', tag_name, 'tag_color', tag_color, 'count', cnt)) from tag_stats), '[]'::jsonb),
-    'by_day', coalesce((select jsonb_agg(jsonb_build_object('day', day, 'count', cnt)) from day_stats), '[]'::jsonb)
-  )
-  into v_stats;
+  SELECT COALESCE(jsonb_agg(
+    jsonb_build_object(
+      'category_id', COALESCE(l.category_id::text, '__uncategorized__'),
+      'category_name', COALESCE(c.name, 'Uncategorized'),
+      'category_color', COALESCE(c.color, '#64748b'),
+      'count', cnt
+    ) ORDER BY cnt DESC
+  ), '[]'::jsonb)
+  INTO v_by_category
+  FROM (
+    SELECT category_id, count(*)::integer AS cnt
+    FROM public.logs
+    WHERE user_id = v_user.id
+    GROUP BY category_id
+  ) l
+  LEFT JOIN public.categories c ON c.id = l.category_id AND c.user_id = v_user.id;
 
-  return jsonb_build_object(
+  SELECT COALESCE(jsonb_agg(
+    jsonb_build_object(
+      'tag_id', t.id,
+      'tag_name', t.name,
+      'tag_color', t.color,
+      'count', tc.cnt
+    ) ORDER BY tc.cnt DESC, lower(t.name)
+  ), '[]'::jsonb)
+  INTO v_by_tag
+  FROM (
+    SELECT tag_id, count(*)::integer AS cnt
+    FROM public.log_tags
+    WHERE user_id = v_user.id
+    GROUP BY tag_id
+  ) tc
+  JOIN public.tags t ON t.id = tc.tag_id AND t.user_id = v_user.id;
+
+  SELECT COALESCE(jsonb_agg(
+    jsonb_build_object(
+      'day', d.day_key,
+      'count', d.cnt
+    ) ORDER BY d.day_key DESC
+  ), '[]'::jsonb)
+  INTO v_by_day
+  FROM (
+    SELECT to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day_key,
+           count(*)::integer AS cnt
+    FROM public.logs
+    WHERE user_id = v_user.id
+    GROUP BY day_key
+    ORDER BY day_key DESC
+    LIMIT 90
+  ) d;
+
+  RETURN jsonb_build_object(
     'categories', v_categories,
     'tags', v_tags,
     'logs', v_logs,
-    'total_count', v_total_count,
+    'total_count', v_total_logs,
     'page', v_page,
     'page_size', v_page_size,
-    'stats', v_stats
+    'stats', jsonb_build_object(
+      'total_logs', v_total_logs,
+      'pinned_logs', v_pinned_logs,
+      'total_categories', v_total_categories,
+      'total_tags', v_total_tags,
+      'by_category', v_by_category,
+      'by_tag', v_by_tag,
+      'by_day', v_by_day
+    )
   );
-end;
+END;
 $$;
 
-create or replace function public.lb_export_logs(
-  p_token text,
-  p_q text default '',
-  p_category_id uuid default null,
-  p_tags text[] default '{}',
-  p_tag_match_mode text default 'any',
-  p_date_from date default null,
-  p_pinned_only boolean default false
-)
-returns jsonb
-language plpgsql
-security definer
-set search_path = pg_catalog, public, extensions
-as $$
-declare
-  v_user_id uuid := public.lb_require_active_session(p_token);
-  v_q text := trim(coalesce(p_q, ''));
-  v_mode text := case when lower(coalesce(p_tag_match_mode, 'any')) = 'all' then 'all' else 'any' end;
-  v_selected_tags text[];
-  v_logs jsonb;
-begin
-  perform public.lb_check_rate_limit('export', v_user_id::text, 20, 300);
-
-  if char_length(v_q) > 200 then
-    raise exception 'Search query is too long (maximum 200 characters).';
-  end if;
-
-  if p_tags is not null and coalesce(array_length(p_tags, 1), 0) > 25 then
-    raise exception 'Too many filter tags (maximum 25).';
-  end if;
-
-  select coalesce(array_agg(distinct public.lb_normalize_tag(x)), '{}')
-  into v_selected_tags
-  from unnest(coalesce(p_tags, '{}')) as x
-  where length(public.lb_normalize_tag(x)) > 0;
-
-  with matched as (
-    select l.id, l.message, l.category_id, l.pinned, l.created_at, l.updated_at,
-           c.name as cat_name, c.color as cat_color
-    from public.logs l
-    left join public.categories c on c.id = l.category_id and c.user_id = l.user_id
-    where l.user_id = v_user_id
-      and (not coalesce(p_pinned_only, false) or l.pinned = true)
-      and (p_category_id is null or l.category_id = p_category_id)
-      and (p_date_from is null or l.created_at >= p_date_from::timestamptz)
-      and (
-        v_q = ''
-        or l.message ilike '%' || replace(replace(replace(v_q, '\', '\\'), '%', '\%'), '_', '\_') || '%' escape '\'
-        or coalesce(c.name, '') ilike '%' || replace(replace(replace(v_q, '\', '\\'), '%', '\%'), '_', '\_') || '%' escape '\'
-        or exists (
-          select 1
-          from public.log_tags ltq
-          join public.tags tq on tq.id = ltq.tag_id and tq.user_id = v_user_id
-          where ltq.log_id = l.id
-            and ltq.user_id = v_user_id
-            and tq.name ilike '%' || replace(replace(replace(v_q, '\', '\\'), '%', '\%'), '_', '\_') || '%' escape '\'
-        )
-      )
-      and (
-        coalesce(array_length(v_selected_tags, 1), 0) = 0
-        or (
-          v_mode = 'any' and exists (
-            select 1
-            from public.log_tags lta
-            join public.tags ta on ta.id = lta.tag_id and ta.user_id = v_user_id
-            where lta.log_id = l.id
-              and lta.user_id = v_user_id
-              and ta.name = any(v_selected_tags)
-          )
-        )
-        or (
-          v_mode = 'all' and (
-            select count(distinct ta.name)
-            from public.log_tags lta
-            join public.tags ta on ta.id = lta.tag_id and ta.user_id = v_user_id
-            where lta.log_id = l.id
-              and lta.user_id = v_user_id
-              and ta.name = any(v_selected_tags)
-          ) = array_length(v_selected_tags, 1)
-        )
-      )
-    order by l.pinned desc, l.created_at desc, l.id desc
-    limit 5000
-  ),
-  matched_tags as (
-    select lt.log_id,
-      jsonb_agg(jsonb_build_object('id', t.id, 'name', t.name, 'color', t.color) order by t.name asc) as tags_json
-    from public.log_tags lt
-    join matched m on m.id = lt.log_id
-    join public.tags t on t.id = lt.tag_id and t.user_id = v_user_id
-    where lt.user_id = v_user_id
-    group by lt.log_id
-  )
-  select coalesce(jsonb_agg(
-    jsonb_build_object(
-      'id', m.id,
-      'message', m.message,
-      'category_id', m.category_id,
-      'category_name', coalesce(m.cat_name, 'Uncategorized'),
-      'category_color', coalesce(m.cat_color, '#64748b'),
-      'tags', coalesce(mt.tags_json, '[]'::jsonb),
-      'pinned', m.pinned,
-      'created_at', m.created_at,
-      'updated_at', m.updated_at
-    ) order by m.pinned desc, m.created_at desc, m.id desc
-  ), '[]'::jsonb)
-  into v_logs
-  from matched m
-  left join matched_tags mt on mt.log_id = m.id;
-
-  return v_logs;
-end;
-$$;
-
--- 6. Categories & Tags RPCs
-create or replace function public.lb_create_category(
+-- Categories
+CREATE OR REPLACE FUNCTION public.lb_create_category(
   p_token text,
   p_name text,
-  p_color text default '#3b82f6'
+  p_color text DEFAULT '#3b82f6'
 )
-returns jsonb
-language plpgsql
-security definer
-set search_path = pg_catalog, public, extensions
-as $$
-declare
-  v_user_id uuid := public.lb_require_active_session(p_token);
-  v_name text := trim(coalesce(p_name, ''));
-  v_color text := coalesce(nullif(trim(p_color), ''), '#3b82f6');
-  v_row public.categories%rowtype;
-begin
-  if char_length(v_name) = 0 or char_length(v_name) > 64 then
-    raise exception 'Category name must be between 1 and 64 characters.';
-  end if;
-  if not public.lb_is_valid_hex_color(v_color) then
-    raise exception 'Category color must be a valid #RRGGBB hex code.';
-  end if;
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions
+AS $$
+DECLARE
+  v_user public.users%ROWTYPE;
+  v_name text := trim(COALESCE(p_name, ''));
+  v_color text := COALESCE(NULLIF(trim(p_color), ''), '#3b82f6');
+  v_cat public.categories%ROWTYPE;
+BEGIN
+  v_user := public._lb_require_session(p_token, true);
+  IF length(v_name) = 0 OR length(v_name) > 64 THEN
+    RAISE EXCEPTION 'Category name must be between 1 and 64 characters.' USING ERRCODE = '22023';
+  END IF;
 
-  if exists (select 1 from public.categories where user_id = v_user_id and lower(name) = lower(v_name)) then
-    raise exception 'Category already exists.';
-  end if;
+  INSERT INTO public.categories (user_id, name, color)
+  VALUES (v_user.id, v_name, v_color)
+  RETURNING * INTO v_cat;
 
-  insert into public.categories (user_id, name, color)
-  values (v_user_id, v_name, v_color)
-  returning * into v_row;
-
-  return jsonb_build_object(
-    'id', v_row.id,
-    'name', v_row.name,
-    'color', v_row.color,
-    'created_at', v_row.created_at,
+  RETURN jsonb_build_object(
+    'id', v_cat.id,
+    'name', v_cat.name,
+    'color', v_cat.color,
+    'created_at', to_char(v_cat.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
     'log_count', 0
   );
-end;
+END;
 $$;
 
-create or replace function public.lb_update_category(
+CREATE OR REPLACE FUNCTION public.lb_update_category(
   p_token text,
   p_id uuid,
   p_name text,
-  p_color text
+  p_color text DEFAULT '#3b82f6'
 )
-returns jsonb
-language plpgsql
-security definer
-set search_path = pg_catalog, public, extensions
-as $$
-declare
-  v_user_id uuid := public.lb_require_active_session(p_token);
-  v_name text := trim(coalesce(p_name, ''));
-  v_color text := coalesce(nullif(trim(p_color), ''), '#3b82f6');
-  v_row public.categories%rowtype;
-begin
-  if char_length(v_name) = 0 or char_length(v_name) > 64 then
-    raise exception 'Category name must be between 1 and 64 characters.';
-  end if;
-  if not public.lb_is_valid_hex_color(v_color) then
-    raise exception 'Category color must be a valid #RRGGBB hex code.';
-  end if;
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions
+AS $$
+DECLARE
+  v_user public.users%ROWTYPE;
+  v_name text := trim(COALESCE(p_name, ''));
+  v_color text := COALESCE(NULLIF(trim(p_color), ''), '#3b82f6');
+  v_cat public.categories%ROWTYPE;
+  v_cnt integer;
+BEGIN
+  v_user := public._lb_require_session(p_token, true);
+  IF length(v_name) = 0 OR length(v_name) > 64 THEN
+    RAISE EXCEPTION 'Category name must be between 1 and 64 characters.' USING ERRCODE = '22023';
+  END IF;
 
-  if exists (
-    select 1 from public.categories
-    where user_id = v_user_id and lower(name) = lower(v_name) and id <> p_id
-  ) then
-    raise exception 'Category already exists.';
-  end if;
+  UPDATE public.categories
+  SET name = v_name,
+      color = v_color
+  WHERE id = p_id AND user_id = v_user.id
+  RETURNING * INTO v_cat;
 
-  update public.categories
-  set name = v_name, color = v_color
-  where id = p_id and user_id = v_user_id
-  returning * into v_row;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Category not found' USING ERRCODE = 'P0002';
+  END IF;
 
-  if v_row.id is null then
-    raise exception 'Category not found.';
-  end if;
-
-  return jsonb_build_object(
-    'id', v_row.id,
-    'name', v_row.name,
-    'color', v_row.color,
-    'created_at', v_row.created_at
+  SELECT count(*)::integer INTO v_cnt FROM public.logs WHERE category_id = v_cat.id AND user_id = v_user.id;
+  RETURN jsonb_build_object(
+    'id', v_cat.id,
+    'name', v_cat.name,
+    'color', v_cat.color,
+    'created_at', to_char(v_cat.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+    'log_count', v_cnt
   );
-end;
+END;
 $$;
 
-create or replace function public.lb_delete_category(p_token text, p_id uuid)
-returns boolean
-language plpgsql
-security definer
-set search_path = pg_catalog, public, extensions
-as $$
-declare
-  v_user_id uuid := public.lb_require_active_session(p_token);
-begin
-  update public.logs
-  set category_id = null, updated_at = now()
-  where user_id = v_user_id and category_id = p_id;
-
-  delete from public.categories where id = p_id and user_id = v_user_id;
-  return found;
-end;
+CREATE OR REPLACE FUNCTION public.lb_delete_category(p_token text, p_id uuid)
+RETURNS boolean
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions
+AS $$
+DECLARE
+  v_user public.users%ROWTYPE;
+BEGIN
+  v_user := public._lb_require_session(p_token, true);
+  UPDATE public.logs SET category_id = NULL WHERE category_id = p_id AND user_id = v_user.id;
+  DELETE FROM public.categories WHERE id = p_id AND user_id = v_user.id;
+  RETURN true;
+END;
 $$;
 
-create or replace function public.lb_create_or_get_tag(
+-- Tags
+CREATE OR REPLACE FUNCTION public.lb_create_or_get_tag(
   p_token text,
   p_name text,
-  p_color text default null
+  p_color text DEFAULT NULL
 )
-returns jsonb
-language plpgsql
-security definer
-set search_path = pg_catalog, public, extensions
-as $$
-declare
-  v_user_id uuid := public.lb_require_active_session(p_token);
-  v_name text := public.lb_normalize_tag(p_name);
-  v_color text;
-  v_row public.tags%rowtype;
-begin
-  if length(v_name) = 0 then
-    raise exception 'Tag name is required.';
-  end if;
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions
+AS $$
+DECLARE
+  v_user public.users%ROWTYPE;
+  v_name text := trim(regexp_replace(COALESCE(p_name, ''), '^#+', ''));
+  v_color text := COALESCE(NULLIF(trim(p_color), ''), '#64748b');
+  v_tag public.tags%ROWTYPE;
+  v_cnt integer;
+BEGIN
+  v_user := public._lb_require_session(p_token, true);
+  IF length(v_name) = 0 OR length(v_name) > 64 THEN
+    RAISE EXCEPTION 'Tag name must be between 1 and 64 characters.' USING ERRCODE = '22023';
+  END IF;
 
-  if p_color is not null and length(trim(p_color)) > 0 then
-    if not public.lb_is_valid_hex_color(trim(p_color)) then
-      raise exception 'Tag color must be a valid #RRGGBB hex code.';
-    end if;
-    v_color := trim(p_color);
-  else
-    v_color := public.lb_default_tag_color(v_name);
-  end if;
+  SELECT * INTO v_tag FROM public.tags WHERE user_id = v_user.id AND lower(name) = lower(v_name) LIMIT 1;
+  IF NOT FOUND THEN
+    INSERT INTO public.tags (user_id, name, color)
+    VALUES (v_user.id, v_name, v_color)
+    ON CONFLICT (user_id, lower(name)) DO NOTHING
+    RETURNING * INTO v_tag;
 
-  select * into v_row
-  from public.tags
-  where user_id = v_user_id and name = v_name
-  limit 1;
+    IF v_tag.id IS NULL THEN
+      SELECT * INTO v_tag FROM public.tags WHERE user_id = v_user.id AND lower(name) = lower(v_name) LIMIT 1;
+    END IF;
+  END IF;
 
-  if v_row.id is null then
-    insert into public.tags (user_id, name, color)
-    values (v_user_id, v_name, v_color)
-    on conflict (user_id, name) do update set name = excluded.name
-    returning * into v_row;
-  end if;
-
-  return jsonb_build_object(
-    'id', v_row.id,
-    'name', v_row.name,
-    'color', v_row.color,
-    'created_at', v_row.created_at
+  SELECT count(*)::integer INTO v_cnt FROM public.log_tags WHERE tag_id = v_tag.id AND user_id = v_user.id;
+  RETURN jsonb_build_object(
+    'id', v_tag.id,
+    'name', v_tag.name,
+    'color', v_tag.color,
+    'created_at', to_char(v_tag.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+    'usage_count', v_cnt
   );
-end;
+END;
 $$;
 
-create or replace function public.lb_update_tag(
+CREATE OR REPLACE FUNCTION public.lb_update_tag(
   p_token text,
   p_id uuid,
   p_name text,
-  p_color text
+  p_color text DEFAULT '#64748b'
 )
-returns jsonb
-language plpgsql
-security definer
-set search_path = pg_catalog, public, extensions
-as $$
-declare
-  v_user_id uuid := public.lb_require_active_session(p_token);
-  v_name text := public.lb_normalize_tag(p_name);
-  v_color text := coalesce(nullif(trim(p_color), ''), '#64748b');
-  v_row public.tags%rowtype;
-begin
-  if length(v_name) = 0 then
-    raise exception 'Tag name is required.';
-  end if;
-  if not public.lb_is_valid_hex_color(v_color) then
-    raise exception 'Tag color must be a valid #RRGGBB hex code.';
-  end if;
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions
+AS $$
+DECLARE
+  v_user public.users%ROWTYPE;
+  v_name text := trim(regexp_replace(COALESCE(p_name, ''), '^#+', ''));
+  v_color text := COALESCE(NULLIF(trim(p_color), ''), '#64748b');
+  v_tag public.tags%ROWTYPE;
+  v_cnt integer;
+BEGIN
+  v_user := public._lb_require_session(p_token, true);
+  IF length(v_name) = 0 OR length(v_name) > 64 THEN
+    RAISE EXCEPTION 'Tag name must be between 1 and 64 characters.' USING ERRCODE = '22023';
+  END IF;
 
-  if exists (
-    select 1 from public.tags
-    where user_id = v_user_id and name = v_name and id <> p_id
-  ) then
-    raise exception 'Tag already exists.';
-  end if;
+  UPDATE public.tags
+  SET name = v_name,
+      color = v_color
+  WHERE id = p_id AND user_id = v_user.id
+  RETURNING * INTO v_tag;
 
-  update public.tags
-  set name = v_name, color = v_color
-  where id = p_id and user_id = v_user_id
-  returning * into v_row;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Tag not found' USING ERRCODE = 'P0002';
+  END IF;
 
-  if v_row.id is null then
-    raise exception 'Tag not found.';
-  end if;
-
-  return jsonb_build_object(
-    'id', v_row.id,
-    'name', v_row.name,
-    'color', v_row.color,
-    'created_at', v_row.created_at
+  SELECT count(*)::integer INTO v_cnt FROM public.log_tags WHERE tag_id = v_tag.id AND user_id = v_user.id;
+  RETURN jsonb_build_object(
+    'id', v_tag.id,
+    'name', v_tag.name,
+    'color', v_tag.color,
+    'created_at', to_char(v_tag.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+    'usage_count', v_cnt
   );
-end;
+END;
 $$;
 
-create or replace function public.lb_delete_tag(p_token text, p_id uuid)
-returns boolean
-language plpgsql
-security definer
-set search_path = pg_catalog, public, extensions
-as $$
-declare
-  v_user_id uuid := public.lb_require_active_session(p_token);
-begin
-  delete from public.tags where id = p_id and user_id = v_user_id;
-  return found;
-end;
+CREATE OR REPLACE FUNCTION public.lb_delete_tag(p_token text, p_id uuid)
+RETURNS boolean
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions
+AS $$
+DECLARE
+  v_user public.users%ROWTYPE;
+BEGIN
+  v_user := public._lb_require_session(p_token, true);
+  DELETE FROM public.log_tags WHERE tag_id = p_id AND user_id = v_user.id;
+  DELETE FROM public.tags WHERE id = p_id AND user_id = v_user.id;
+  RETURN true;
+END;
 $$;
 
--- 7. Logs CRUD, Bulk & Import RPCs
-create or replace function public.lb_create_log(
+-- Logs
+CREATE OR REPLACE FUNCTION public.lb_create_log(
   p_token text,
   p_message text,
-  p_category_id uuid default null,
-  p_tags text[] default '{}',
-  p_pinned boolean default false,
-  p_created_at timestamptz default null
+  p_category_id uuid DEFAULT NULL,
+  p_tags text[] DEFAULT '{}'::text[],
+  p_pinned boolean DEFAULT false,
+  p_created_at timestamp with time zone DEFAULT NULL
 )
-returns jsonb
-language plpgsql
-security definer
-set search_path = pg_catalog, public, extensions
-as $$
-declare
-  v_user_id uuid := public.lb_require_active_session(p_token);
-  v_msg text := trim(coalesce(p_message, ''));
-  v_cat_id uuid := null;
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions
+AS $$
+DECLARE
+  v_user public.users%ROWTYPE;
+  v_msg text := trim(COALESCE(p_message, ''));
+  v_safe_cat_id uuid := NULL;
+  v_created_at timestamp with time zone := COALESCE(p_created_at, now());
   v_log_id uuid;
-  v_ts timestamptz := coalesce(p_created_at, now());
-begin
-  if char_length(v_msg) = 0 or char_length(v_msg) > 10000 then
-    raise exception 'Log message must be between 1 and 10,000 characters.';
-  end if;
+BEGIN
+  v_user := public._lb_require_session(p_token, true);
+  IF length(v_msg) = 0 THEN
+    RAISE EXCEPTION 'Message is required' USING ERRCODE = '22023';
+  END IF;
 
-  if p_tags is not null and coalesce(array_length(p_tags, 1), 0) > 25 then
-    raise exception 'A log cannot have more than 25 tags.';
-  end if;
+  IF p_category_id IS NOT NULL THEN
+    SELECT id INTO v_safe_cat_id
+    FROM public.categories
+    WHERE id = p_category_id AND user_id = v_user.id;
+  END IF;
 
-  if p_category_id is not null then
-    select id into v_cat_id
-    from public.categories
-    where id = p_category_id and user_id = v_user_id
-    limit 1;
+  INSERT INTO public.logs (user_id, message, category_id, pinned, created_at, updated_at)
+  VALUES (v_user.id, v_msg, v_safe_cat_id, COALESCE(p_pinned, false), v_created_at, now())
+  RETURNING id INTO v_log_id;
 
-    if v_cat_id is null then
-      raise exception 'Category not found or access denied.';
-    end if;
-  end if;
+  PERFORM public._lb_replace_log_tags_by_name(v_log_id, v_user.id, p_tags);
 
-  insert into public.logs (user_id, message, category_id, pinned, created_at, updated_at)
-  values (v_user_id, v_msg, v_cat_id, coalesce(p_pinned, false), v_ts, v_ts)
-  returning id into v_log_id;
-
-  perform public.lb_sync_log_tags(v_user_id, v_log_id, p_tags);
-
-  return public.lb_hydrate_log(v_user_id, v_log_id);
-end;
+  RETURN public._lb_serialize_log(v_log_id, v_user.id);
+END;
 $$;
 
-create or replace function public.lb_update_log(
+CREATE OR REPLACE FUNCTION public.lb_update_log(
   p_token text,
   p_id uuid,
-  p_message text default null,
-  p_category_id uuid default null,
-  p_clear_category boolean default false,
-  p_tags text[] default null,
-  p_pinned boolean default null
+  p_message text,
+  p_category_id uuid DEFAULT NULL,
+  p_clear_category boolean DEFAULT false,
+  p_tags text[] DEFAULT NULL,
+  p_pinned boolean DEFAULT false
 )
-returns jsonb
-language plpgsql
-security definer
-set search_path = pg_catalog, public, extensions
-as $$
-declare
-  v_user_id uuid := public.lb_require_active_session(p_token);
-  v_existing public.logs%rowtype;
-  v_new_cat_id uuid;
-  v_new_msg text;
-begin
-  select * into v_existing
-  from public.logs
-  where id = p_id and user_id = v_user_id
-  limit 1;
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions
+AS $$
+DECLARE
+  v_user public.users%ROWTYPE;
+  v_msg text := trim(COALESCE(p_message, ''));
+  v_existing public.logs%ROWTYPE;
+  v_next_cat_id uuid;
+BEGIN
+  v_user := public._lb_require_session(p_token, true);
+  IF length(v_msg) = 0 THEN
+    RAISE EXCEPTION 'Message is required' USING ERRCODE = '22023';
+  END IF;
 
-  if v_existing.id is null then
-    raise exception 'Log not found.';
-  end if;
+  SELECT * INTO v_existing FROM public.logs WHERE id = p_id AND user_id = v_user.id;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Log not found' USING ERRCODE = 'P0002';
+  END IF;
 
-  if p_message is not null then
-    v_new_msg := trim(p_message);
-    if char_length(v_new_msg) = 0 or char_length(v_new_msg) > 10000 then
-      raise exception 'Log message must be between 1 and 10,000 characters.';
-    end if;
-  else
-    v_new_msg := v_existing.message;
-  end if;
+  IF COALESCE(p_clear_category, false) THEN
+    v_next_cat_id := NULL;
+  ELSIF p_category_id IS NOT NULL THEN
+    SELECT id INTO v_next_cat_id FROM public.categories WHERE id = p_category_id AND user_id = v_user.id;
+  ELSE
+    v_next_cat_id := v_existing.category_id;
+  END IF;
 
-  if p_tags is not null and coalesce(array_length(p_tags, 1), 0) > 25 then
-    raise exception 'A log cannot have more than 25 tags.';
-  end if;
+  UPDATE public.logs
+  SET message = v_msg,
+      category_id = v_next_cat_id,
+      pinned = COALESCE(p_pinned, v_existing.pinned),
+      updated_at = now()
+  WHERE id = p_id AND user_id = v_user.id;
 
-  if p_clear_category then
-    v_new_cat_id := null;
-  elsif p_category_id is not null then
-    select id into v_new_cat_id
-    from public.categories
-    where id = p_category_id and user_id = v_user_id
-    limit 1;
+  IF p_tags IS NOT NULL THEN
+    PERFORM public._lb_replace_log_tags_by_name(p_id, v_user.id, p_tags);
+  END IF;
 
-    if v_new_cat_id is null then
-      raise exception 'Category not found or access denied.';
-    end if;
-  else
-    v_new_cat_id := v_existing.category_id;
-  end if;
-
-  update public.logs
-  set
-    message = v_new_msg,
-    category_id = v_new_cat_id,
-    pinned = coalesce(p_pinned, v_existing.pinned),
-    updated_at = now()
-  where id = p_id and user_id = v_user_id;
-
-  if p_tags is not null then
-    perform public.lb_sync_log_tags(v_user_id, p_id, p_tags);
-  end if;
-
-  return public.lb_hydrate_log(v_user_id, p_id);
-end;
+  RETURN public._lb_serialize_log(p_id, v_user.id);
+END;
 $$;
 
-create or replace function public.lb_toggle_pin(p_token text, p_id uuid)
-returns jsonb
-language plpgsql
-security definer
-set search_path = pg_catalog, public, extensions
-as $$
-declare
-  v_user_id uuid := public.lb_require_active_session(p_token);
-begin
-  update public.logs
-  set pinned = not pinned, updated_at = now()
-  where id = p_id and user_id = v_user_id;
-
-  if not found then
-    raise exception 'Log not found.';
-  end if;
-
-  return public.lb_hydrate_log(v_user_id, p_id);
-end;
+CREATE OR REPLACE FUNCTION public.lb_delete_log(p_token text, p_id uuid)
+RETURNS boolean
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions
+AS $$
+DECLARE
+  v_user public.users%ROWTYPE;
+BEGIN
+  v_user := public._lb_require_session(p_token, true);
+  DELETE FROM public.log_tags WHERE log_id = p_id AND user_id = v_user.id;
+  DELETE FROM public.logs WHERE id = p_id AND user_id = v_user.id;
+  RETURN true;
+END;
 $$;
 
-create or replace function public.lb_delete_log(p_token text, p_id uuid)
-returns boolean
-language plpgsql
-security definer
-set search_path = pg_catalog, public, extensions
-as $$
-declare
-  v_user_id uuid := public.lb_require_active_session(p_token);
-begin
-  delete from public.logs where id = p_id and user_id = v_user_id;
-  return found;
-end;
+CREATE OR REPLACE FUNCTION public.lb_toggle_pin(p_token text, p_id uuid)
+RETURNS boolean
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions
+AS $$
+DECLARE
+  v_user public.users%ROWTYPE;
+BEGIN
+  v_user := public._lb_require_session(p_token, true);
+  UPDATE public.logs
+  SET pinned = NOT pinned,
+      updated_at = now()
+  WHERE id = p_id AND user_id = v_user.id;
+  RETURN FOUND;
+END;
 $$;
 
-create or replace function public.lb_bulk_logs_action(
-  p_token text,
-  p_ids uuid[],
-  p_action text,
-  p_category_id uuid default null,
-  p_tag text default null
-)
-returns integer
-language plpgsql
-security definer
-set search_path = pg_catalog, public, extensions
-as $$
-declare
-  v_user_id uuid := public.lb_require_active_session(p_token);
-  v_affected int := 0;
-  v_clean_tag text;
-  v_tag_id uuid;
-  v_log_id uuid;
-  v_cat_id uuid := null;
-begin
-  perform public.lb_check_rate_limit('bulk', v_user_id::text, 30, 60);
-
-  if p_ids is null or array_length(p_ids, 1) is null then
-    return 0;
-  end if;
-
-  if array_length(p_ids, 1) > 200 then
-    raise exception 'Bulk action is limited to 200 logs per request.';
-  end if;
-
-  if p_action = 'delete' then
-    delete from public.logs where user_id = v_user_id and id = any(p_ids);
-    get diagnostics v_affected = row_count;
-  elsif p_action = 'pin' then
-    update public.logs set pinned = true, updated_at = now()
-    where user_id = v_user_id and id = any(p_ids);
-    get diagnostics v_affected = row_count;
-  elsif p_action = 'unpin' then
-    update public.logs set pinned = false, updated_at = now()
-    where user_id = v_user_id and id = any(p_ids);
-    get diagnostics v_affected = row_count;
-  elsif p_action = 'category' then
-    if p_category_id is not null then
-      select id into v_cat_id
-      from public.categories
-      where id = p_category_id and user_id = v_user_id
-      limit 1;
-
-      if v_cat_id is null then
-        raise exception 'Category not found or access denied.';
-      end if;
-    end if;
-
-    update public.logs set category_id = v_cat_id, updated_at = now()
-    where user_id = v_user_id and id = any(p_ids);
-    get diagnostics v_affected = row_count;
-  elsif p_action = 'add_tag' then
-    v_clean_tag := public.lb_normalize_tag(p_tag);
-    if length(v_clean_tag) = 0 then
-      raise exception 'Tag name is required.';
-    end if;
-
-    select id into v_tag_id
-    from public.tags
-    where user_id = v_user_id and name = v_clean_tag
-    limit 1;
-
-    if v_tag_id is null then
-      insert into public.tags (user_id, name, color)
-      values (v_user_id, v_clean_tag, public.lb_default_tag_color(v_clean_tag))
-      on conflict (user_id, name) do update set name = excluded.name
-      returning id into v_tag_id;
-    end if;
-
-    for v_log_id in select id from public.logs where user_id = v_user_id and id = any(p_ids) loop
-      if (select count(*) from public.log_tags where log_id = v_log_id and user_id = v_user_id) < 25 then
-        insert into public.log_tags (user_id, log_id, tag_id)
-        values (v_user_id, v_log_id, v_tag_id)
-        on conflict do nothing;
-        v_affected := v_affected + 1;
-      end if;
-    end loop;
-  else
-    raise exception 'Unsupported bulk action.';
-  end if;
-
-  return v_affected;
-end;
-$$;
-
-create or replace function public.lb_import_logs(p_token text, p_records jsonb)
-returns jsonb
-language plpgsql
-security definer
-set search_path = pg_catalog, public, extensions
-as $$
-declare
-  v_user_id uuid := public.lb_require_active_session(p_token);
+-- Import / Export
+CREATE OR REPLACE FUNCTION public.lb_import_logs(p_token text, p_records jsonb)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions
+AS $$
+DECLARE
+  v_user public.users%ROWTYPE;
   v_item jsonb;
   v_msg text;
-  v_cat_json jsonb;
   v_cat_name text;
   v_cat_id uuid;
-  v_tags_json jsonb;
-  v_pinned_json jsonb;
-  v_pinned boolean;
-  v_created_at_raw text;
-  v_created_at timestamptz;
   v_tags text[];
+  v_pinned boolean;
+  v_created_at timestamp with time zone;
   v_log_id uuid;
-  v_imported int := 0;
-  v_skipped int := 0;
-  v_failed int := 0;
-  v_errors text[] := '{}';
-  v_count int;
-begin
-  perform public.lb_check_rate_limit('import', v_user_id::text, 10, 300);
+  v_imported integer := 0;
+  v_skipped integer := 0;
+  v_failed integer := 0;
+  v_errors jsonb := '[]'::jsonb;
+BEGIN
+  v_user := public._lb_require_session(p_token, true);
 
-  if p_records is null or jsonb_typeof(p_records) <> 'array' then
-    raise exception 'Import records must be a JSON array.';
-  end if;
+  IF p_records IS NULL OR jsonb_typeof(p_records) <> 'array' THEN
+    RETURN jsonb_build_object('imported', 0, 'skipped', 0, 'failed', 0, 'errors', jsonb_build_array('p_records must be a JSON array'));
+  END IF;
 
-  v_count := jsonb_array_length(p_records);
-  if v_count > 500 then
-    raise exception 'Import is limited to 500 records per request.';
-  end if;
+  IF jsonb_array_length(p_records) > 500 THEN
+    RAISE EXCEPTION 'Import batch exceeds 500 records limit.' USING ERRCODE = '22023';
+  END IF;
 
-  if octet_length(p_records::text) > 1048576 then
-    raise exception 'Import payload exceeds 1 MB limit.';
-  end if;
-
-  for v_item in select * from jsonb_array_elements(p_records) loop
-    if jsonb_typeof(v_item) <> 'object' then
-      v_failed := v_failed + 1;
-      if coalesce(array_length(v_errors, 1), 0) < 20 then
-        v_errors := array_append(v_errors, 'Record must be a JSON object');
-      end if;
-      continue;
-    end if;
-
-    v_msg := trim(coalesce(v_item->>'message', ''));
-    if char_length(v_msg) = 0 or char_length(v_msg) > 10000 then
-      v_failed := v_failed + 1;
-      if coalesce(array_length(v_errors, 1), 0) < 20 then
-        v_errors := array_append(v_errors, 'Message must be between 1 and 10,000 characters');
-      end if;
-      continue;
-    end if;
-
-    v_cat_json := v_item->'category';
-    if v_cat_json is not null and jsonb_typeof(v_cat_json) not in ('null', 'string') then
-      v_failed := v_failed + 1;
-      if coalesce(array_length(v_errors, 1), 0) < 20 then
-        v_errors := array_append(v_errors, 'Category must be a string');
-      end if;
-      continue;
-    end if;
-
-    v_tags_json := coalesce(v_item->'tags', '[]'::jsonb);
-    if jsonb_typeof(v_tags_json) = 'null' then
-      v_tags_json := '[]'::jsonb;
-    elsif jsonb_typeof(v_tags_json) <> 'array' then
-      v_failed := v_failed + 1;
-      if coalesce(array_length(v_errors, 1), 0) < 20 then
-        v_errors := array_append(v_errors, 'Tags must be an array of strings');
-      end if;
-      continue;
-    end if;
-
-    select coalesce(array_agg(value::text), '{}')
-    into v_tags
-    from jsonb_array_elements_text(v_tags_json);
-
-    if coalesce(array_length(v_tags, 1), 0) > 25 then
-      v_failed := v_failed + 1;
-      if coalesce(array_length(v_errors, 1), 0) < 20 then
-        v_errors := array_append(v_errors, 'Log exceeds maximum of 25 tags');
-      end if;
-      continue;
-    end if;
-
-    v_pinned_json := v_item->'pinned';
-    if v_pinned_json is null or jsonb_typeof(v_pinned_json) = 'null' then
-      v_pinned := false;
-    elsif jsonb_typeof(v_pinned_json) = 'boolean' then
-      v_pinned := (v_item->>'pinned')::boolean;
-    elsif jsonb_typeof(v_pinned_json) = 'string' and lower(trim(v_item->>'pinned')) in ('true', 'false') then
-      v_pinned := lower(trim(v_item->>'pinned')) = 'true';
-    else
-      v_failed := v_failed + 1;
-      if coalesce(array_length(v_errors, 1), 0) < 20 then
-        v_errors := array_append(v_errors, 'Invalid pinned boolean value');
-      end if;
-      continue;
-    end if;
-
-    v_created_at_raw := nullif(trim(coalesce(v_item->>'created_at', '')), '');
-    if v_created_at_raw is null then
-      v_created_at := now();
-    else
-      begin
-        v_created_at := v_created_at_raw::timestamptz;
-      exception when others then
+  FOR v_item IN SELECT value FROM jsonb_array_elements(p_records) LOOP
+    BEGIN
+      v_msg := trim(COALESCE(v_item->>'message', ''));
+      IF length(v_msg) = 0 THEN
         v_failed := v_failed + 1;
-        if coalesce(array_length(v_errors, 1), 0) < 20 then
-          v_errors := array_append(v_errors, 'Invalid created_at timestamp');
-        end if;
-        continue;
-      end;
-    end if;
+        IF jsonb_array_length(v_errors) < 20 THEN
+          v_errors := v_errors || to_jsonb('Skipped record with empty message'::text);
+        END IF;
+        CONTINUE;
+      END IF;
 
-    if exists (select 1 from public.logs where user_id = v_user_id and message = v_msg) then
-      v_skipped := v_skipped + 1;
-      continue;
-    end if;
+      v_cat_name := NULLIF(trim(COALESCE(v_item->>'category', '')), '');
+      v_cat_id := NULL;
+      IF v_cat_name IS NOT NULL AND lower(v_cat_name) <> 'uncategorized' THEN
+        SELECT id INTO v_cat_id
+        FROM public.categories
+        WHERE user_id = v_user.id AND lower(name) = lower(v_cat_name)
+        LIMIT 1;
 
-    v_cat_name := left(coalesce(nullif(trim(v_item->>'category'), ''), 'General'), 64);
-    v_cat_id := public.lb_find_or_create_category(v_user_id, v_cat_name);
+        IF v_cat_id IS NULL THEN
+          INSERT INTO public.categories (user_id, name, color)
+          VALUES (v_user.id, v_cat_name, '#3b82f6')
+          ON CONFLICT (user_id, lower(name)) DO NOTHING
+          RETURNING id INTO v_cat_id;
 
-    insert into public.logs (user_id, message, category_id, pinned, created_at, updated_at)
-    values (v_user_id, v_msg, v_cat_id, v_pinned, v_created_at, v_created_at)
-    returning id into v_log_id;
+          IF v_cat_id IS NULL THEN
+            SELECT id INTO v_cat_id
+            FROM public.categories
+            WHERE user_id = v_user.id AND lower(name) = lower(v_cat_name)
+            LIMIT 1;
+          END IF;
+        END IF;
+      END IF;
 
-    perform public.lb_sync_log_tags(v_user_id, v_log_id, v_tags);
-    v_imported := v_imported + 1;
-  end loop;
+      v_pinned := COALESCE((v_item->>'pinned')::boolean, false);
+      BEGIN
+        v_created_at := COALESCE(NULLIF(trim(v_item->>'created_at'), '')::timestamp with time zone, now());
+      EXCEPTION WHEN OTHERS THEN
+        v_created_at := now();
+      END;
 
-  return jsonb_build_object(
+      IF EXISTS (
+        SELECT 1 FROM public.logs
+        WHERE user_id = v_user.id
+          AND trim(message) = v_msg
+          AND date_trunc('second', created_at) = date_trunc('second', v_created_at)
+      ) THEN
+        v_skipped := v_skipped + 1;
+        CONTINUE;
+      END IF;
+
+      INSERT INTO public.logs (user_id, message, category_id, pinned, created_at, updated_at)
+      VALUES (v_user.id, v_msg, v_cat_id, v_pinned, v_created_at, now())
+      RETURNING id INTO v_log_id;
+
+      IF jsonb_typeof(v_item->'tags') = 'array' THEN
+        SELECT COALESCE(array_agg(value), '{}'::text[])
+        INTO v_tags
+        FROM jsonb_array_elements_text(v_item->'tags') AS value;
+        PERFORM public._lb_replace_log_tags_by_name(v_log_id, v_user.id, v_tags);
+      END IF;
+
+      v_imported := v_imported + 1;
+    EXCEPTION WHEN OTHERS THEN
+      v_failed := v_failed + 1;
+      IF jsonb_array_length(v_errors) < 20 THEN
+        v_errors := v_errors || to_jsonb(SQLERRM);
+      END IF;
+    END;
+  END LOOP;
+
+  RETURN jsonb_build_object(
     'imported', v_imported,
     'skipped', v_skipped,
     'failed', v_failed,
-    'errors', to_jsonb(v_errors)
+    'errors', v_errors
   );
-end;
+END;
 $$;
 
--- 8. API Tokens & Webhook Ingestion RPCs
-create or replace function public.lb_list_api_tokens(p_token text)
-returns jsonb
-language plpgsql
-security definer
-set search_path = pg_catalog, public, extensions
-as $$
-declare
-  v_user_id uuid := public.lb_require_active_session(p_token);
-begin
-  return coalesce((
-    select jsonb_agg(
-      jsonb_build_object(
-        'id', id,
-        'name', name,
-        'token_prefix', token_prefix,
-        'last_used_at', last_used_at,
-        'created_at', created_at
-      ) order by created_at desc
-    )
-    from public.api_tokens
-    where user_id = v_user_id
+CREATE OR REPLACE FUNCTION public.lb_export_logs(p_token text)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions
+AS $$
+DECLARE
+  v_user public.users%ROWTYPE;
+BEGIN
+  v_user := public._lb_require_session(p_token, true);
+  RETURN COALESCE((
+    SELECT jsonb_agg(public._lb_serialize_log(l.id, v_user.id) ORDER BY l.pinned DESC, l.created_at DESC)
+    FROM public.logs l
+    WHERE l.user_id = v_user.id
   ), '[]'::jsonb);
-end;
+END;
 $$;
 
-create or replace function public.lb_create_api_token(p_token text, p_name text)
-returns jsonb
-language plpgsql
-security definer
-set search_path = pg_catalog, public, extensions
-as $$
-declare
-  v_user_id uuid := public.lb_require_active_session(p_token);
-  v_name text := trim(coalesce(p_name, ''));
+-- API Tokens (stored hashed; raw_token returned ONLY once upon creation)
+CREATE OR REPLACE FUNCTION public.lb_list_api_tokens(p_token text)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions
+AS $$
+DECLARE
+  v_user public.users%ROWTYPE;
+BEGIN
+  v_user := public._lb_require_session(p_token, true);
+  RETURN COALESCE((
+    SELECT jsonb_agg(
+      jsonb_build_object(
+        'id', tk.id,
+        'name', tk.name,
+        'token_prefix', tk.token_prefix,
+        'last_used_at', CASE WHEN tk.last_used_at IS NULL THEN NULL
+                             ELSE to_char(tk.last_used_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') END,
+        'created_at', to_char(tk.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+        'raw_token', NULL
+      ) ORDER BY tk.created_at DESC
+    )
+    FROM public.lb_api_tokens tk
+    WHERE tk.user_id = v_user.id
+  ), '[]'::jsonb);
+END;
+$$;
+
+CREATE OR REPLACE FUNCTION public.lb_create_api_token(p_token text, p_name text)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions
+AS $$
+DECLARE
+  v_user public.users%ROWTYPE;
+  v_name text := COALESCE(NULLIF(trim(p_name), ''), 'API Token');
   v_raw text;
   v_prefix text;
-  v_row public.api_tokens%rowtype;
-begin
-  perform public.lb_check_rate_limit('create_token', v_user_id::text, 15, 900);
+  v_row public.lb_api_tokens%ROWTYPE;
+BEGIN
+  v_user := public._lb_require_session(p_token, true);
+  v_raw := 'lb_' || encode(extensions.gen_random_bytes(24), 'hex');
+  v_prefix := substr(v_raw, 1, 11) || '…';
 
-  if char_length(v_name) = 0 or char_length(v_name) > 64 then
-    raise exception 'Token name must be between 1 and 64 characters.';
-  end if;
+  INSERT INTO public.lb_api_tokens (user_id, name, token_prefix, token_hash)
+  VALUES (v_user.id, left(v_name, 80), v_prefix, public._lb_sha256_hex(v_raw))
+  RETURNING * INTO v_row;
 
-  if (select count(*) from public.api_tokens where user_id = v_user_id) >= 25 then
-    raise exception 'Maximum of 25 active API tokens reached.';
-  end if;
-
-  v_raw := 'lbk_' || encode(gen_random_bytes(24), 'hex');
-  v_prefix := left(v_raw, 12);
-
-  insert into public.api_tokens (user_id, name, token_prefix, token_hash)
-  values (v_user_id, v_name, v_prefix, public.lb_hash_token(v_raw))
-  returning * into v_row;
-
-  return jsonb_build_object(
+  RETURN jsonb_build_object(
     'id', v_row.id,
     'name', v_row.name,
     'token_prefix', v_row.token_prefix,
-    'last_used_at', v_row.last_used_at,
-    'created_at', v_row.created_at,
+    'last_used_at', NULL,
+    'created_at', to_char(v_row.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
     'raw_token', v_raw
   );
-end;
+END;
 $$;
 
-create or replace function public.lb_delete_api_token(p_token text, p_id uuid)
-returns boolean
-language plpgsql
-security definer
-set search_path = pg_catalog, public, extensions
-as $$
-declare
-  v_user_id uuid := public.lb_require_active_session(p_token);
-begin
-  delete from public.api_tokens where id = p_id and user_id = v_user_id;
-  return found;
-end;
+CREATE OR REPLACE FUNCTION public.lb_delete_api_token(p_token text, p_id uuid)
+RETURNS boolean
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions
+AS $$
+DECLARE
+  v_user public.users%ROWTYPE;
+BEGIN
+  v_user := public._lb_require_session(p_token, true);
+  DELETE FROM public.lb_api_tokens WHERE id = p_id AND user_id = v_user.id;
+  RETURN FOUND;
+END;
 $$;
 
-create or replace function public.lb_ingest_webhook(
-  p_raw_token text,
-  p_message text,
-  p_category text default 'Webhook',
-  p_tags text[] default '{}',
-  p_pinned boolean default false
-)
-returns jsonb
-language plpgsql
-security definer
-set search_path = pg_catalog, public, extensions
-as $$
-declare
-  v_raw_token text := trim(coalesce(p_raw_token, ''));
-  v_token_hash text;
-  v_token_id uuid;
-  v_user_id uuid;
-  v_must_change boolean;
-  v_msg text := trim(coalesce(p_message, ''));
-  v_cat_name text := left(coalesce(nullif(trim(p_category), ''), 'Webhook'), 64);
-  v_cat_id uuid;
-  v_log_id uuid;
-begin
-  if length(v_raw_token) < 16 or length(v_raw_token) > 128 or left(v_raw_token, 4) <> 'lbk_' then
-    raise exception 'UNAUTHORIZED: Missing or invalid API token';
-  end if;
+-- -----------------------------------------------------------------------------
+-- 8. Explicit Function Grants (Least Privilege)
+-- -----------------------------------------------------------------------------
+GRANT USAGE ON SCHEMA public TO anon, authenticated;
 
-  v_token_hash := public.lb_hash_token(v_raw_token);
-  perform public.lb_check_rate_limit('webhook', v_token_hash, 120, 60);
+REVOKE ALL ON FUNCTION
+  public.lb_login(text, text),
+  public.lb_verify_email(text, text),
+  public.lb_me(text),
+  public.lb_logout(text),
+  public.lb_change_password(text, text, text),
+  public.lb_delete_account(text, text),
+  public.lb_get_workspace(text, integer, integer),
+  public.lb_create_category(text, text, text),
+  public.lb_update_category(text, uuid, text, text),
+  public.lb_delete_category(text, uuid),
+  public.lb_create_or_get_tag(text, text, text),
+  public.lb_update_tag(text, uuid, text, text),
+  public.lb_delete_tag(text, uuid),
+  public.lb_create_log(text, text, uuid, text[], boolean, timestamp with time zone),
+  public.lb_update_log(text, uuid, text, uuid, boolean, text[], boolean),
+  public.lb_delete_log(text, uuid),
+  public.lb_toggle_pin(text, uuid),
+  public.lb_import_logs(text, jsonb),
+  public.lb_export_logs(text),
+  public.lb_list_api_tokens(text),
+  public.lb_create_api_token(text, text),
+  public.lb_delete_api_token(text, uuid)
+FROM PUBLIC;
 
-  if char_length(v_msg) = 0 or char_length(v_msg) > 10000 then
-    raise exception 'Log message must be between 1 and 10,000 characters.';
-  end if;
+GRANT EXECUTE ON FUNCTION
+  public.lb_login(text, text),
+  public.lb_verify_email(text, text),
+  public.lb_me(text),
+  public.lb_logout(text),
+  public.lb_change_password(text, text, text),
+  public.lb_delete_account(text, text),
+  public.lb_get_workspace(text, integer, integer),
+  public.lb_create_category(text, text, text),
+  public.lb_update_category(text, uuid, text, text),
+  public.lb_delete_category(text, uuid),
+  public.lb_create_or_get_tag(text, text, text),
+  public.lb_update_tag(text, uuid, text, text),
+  public.lb_delete_tag(text, uuid),
+  public.lb_create_log(text, text, uuid, text[], boolean, timestamp with time zone),
+  public.lb_update_log(text, uuid, text, uuid, boolean, text[], boolean),
+  public.lb_delete_log(text, uuid),
+  public.lb_toggle_pin(text, uuid),
+  public.lb_import_logs(text, jsonb),
+  public.lb_export_logs(text),
+  public.lb_list_api_tokens(text),
+  public.lb_create_api_token(text, text),
+  public.lb_delete_api_token(text, uuid)
+TO anon, authenticated;
 
-  if p_tags is not null and coalesce(array_length(p_tags, 1), 0) > 25 then
-    raise exception 'A log cannot have more than 25 tags.';
-  end if;
-
-  select t.id, t.user_id, u.must_change_password
-  into v_token_id, v_user_id, v_must_change
-  from public.api_tokens t
-  join public.users u on u.id = t.user_id
-  where t.token_hash = v_token_hash
-  limit 1;
-
-  if v_user_id is null then
-    raise exception 'UNAUTHORIZED: Invalid API token';
-  end if;
-
-  if coalesce(v_must_change, false) then
-    raise exception 'PASSWORD_CHANGE_REQUIRED: Password change is required before accessing this resource.';
-  end if;
-
-  update public.api_tokens set last_used_at = now() where id = v_token_id;
-
-  v_cat_id := public.lb_find_or_create_category(v_user_id, v_cat_name);
-
-  insert into public.logs (user_id, message, category_id, pinned)
-  values (v_user_id, v_msg, v_cat_id, coalesce(p_pinned, false))
-  returning id into v_log_id;
-
-  perform public.lb_sync_log_tags(v_user_id, v_log_id, p_tags);
-
-  return jsonb_build_object('log', public.lb_hydrate_log(v_user_id, v_log_id));
-end;
-$$;
-
--- 9. Strict Function Execution Privileges (Exact Signatures)
-revoke all on function public.lb_hash_token(text) from public, anon, authenticated;
-revoke all on function public.lb_is_valid_hex_color(text) from public, anon, authenticated;
-revoke all on function public.lb_normalize_username(text) from public, anon, authenticated;
-revoke all on function public.lb_normalize_tag(text) from public, anon, authenticated;
-revoke all on function public.lb_default_tag_color(text) from public, anon, authenticated;
-revoke all on function public.lb_hash_password(text) from public, anon, authenticated;
-revoke all on function public.lb_verify_password(text, text) from public, anon, authenticated;
-revoke all on function public.lb_check_rate_limit(text, text, integer, integer) from public, anon, authenticated;
-revoke all on function public.lb_cleanup_expired_sessions(integer) from public, anon, authenticated;
-revoke all on function public.lb_require_session(text) from public, anon, authenticated;
-revoke all on function public.lb_require_active_session(text) from public, anon, authenticated;
-revoke all on function public.lb_hydrate_log(uuid, uuid) from public, anon, authenticated;
-revoke all on function public.lb_find_or_create_category(uuid, text) from public, anon, authenticated;
-revoke all on function public.lb_sync_log_tags(uuid, uuid, text[]) from public, anon, authenticated;
-
-grant execute on function public.lb_cleanup_expired_sessions(integer) to service_role;
-
-revoke all on function public.lb_signup(text, text) from public, anon, authenticated;
-revoke all on function public.lb_login(text, text) from public;
-revoke all on function public.lb_logout(text) from public;
-revoke all on function public.lb_me(text) from public;
-revoke all on function public.lb_change_password(text, text, text) from public;
-revoke all on function public.lb_get_workspace(text, integer, integer, text, uuid, text[], text, date, boolean) from public;
-revoke all on function public.lb_export_logs(text, text, uuid, text[], text, date, boolean) from public;
-revoke all on function public.lb_create_category(text, text, text) from public;
-revoke all on function public.lb_update_category(text, uuid, text, text) from public;
-revoke all on function public.lb_delete_category(text, uuid) from public;
-revoke all on function public.lb_create_or_get_tag(text, text, text) from public;
-revoke all on function public.lb_update_tag(text, uuid, text, text) from public;
-revoke all on function public.lb_delete_tag(text, uuid) from public;
-revoke all on function public.lb_create_log(text, text, uuid, text[], boolean, timestamptz) from public;
-revoke all on function public.lb_update_log(text, uuid, text, uuid, boolean, text[], boolean) from public;
-revoke all on function public.lb_toggle_pin(text, uuid) from public;
-revoke all on function public.lb_delete_log(text, uuid) from public;
-revoke all on function public.lb_bulk_logs_action(text, uuid[], text, uuid, text) from public;
-revoke all on function public.lb_import_logs(text, jsonb) from public;
-revoke all on function public.lb_list_api_tokens(text) from public;
-revoke all on function public.lb_create_api_token(text, text) from public;
-revoke all on function public.lb_delete_api_token(text, uuid) from public;
-revoke all on function public.lb_ingest_webhook(text, text, text, text[], boolean) from public;
-
-grant usage on schema public to anon, authenticated;
-grant execute on function public.lb_login(text, text) to anon, authenticated;
-grant execute on function public.lb_logout(text) to anon, authenticated;
-grant execute on function public.lb_me(text) to anon, authenticated;
-grant execute on function public.lb_change_password(text, text, text) to anon, authenticated;
-grant execute on function public.lb_get_workspace(text, integer, integer, text, uuid, text[], text, date, boolean) to anon, authenticated;
-grant execute on function public.lb_export_logs(text, text, uuid, text[], text, date, boolean) to anon, authenticated;
-grant execute on function public.lb_create_category(text, text, text) to anon, authenticated;
-grant execute on function public.lb_update_category(text, uuid, text, text) to anon, authenticated;
-grant execute on function public.lb_delete_category(text, uuid) to anon, authenticated;
-grant execute on function public.lb_create_or_get_tag(text, text, text) to anon, authenticated;
-grant execute on function public.lb_update_tag(text, uuid, text, text) to anon, authenticated;
-grant execute on function public.lb_delete_tag(text, uuid) to anon, authenticated;
-grant execute on function public.lb_create_log(text, text, uuid, text[], boolean, timestamptz) to anon, authenticated;
-grant execute on function public.lb_update_log(text, uuid, text, uuid, boolean, text[], boolean) to anon, authenticated;
-grant execute on function public.lb_toggle_pin(text, uuid) to anon, authenticated;
-grant execute on function public.lb_delete_log(text, uuid) to anon, authenticated;
-grant execute on function public.lb_bulk_logs_action(text, uuid[], text, uuid, text) to anon, authenticated;
-grant execute on function public.lb_import_logs(text, jsonb) to anon, authenticated;
-grant execute on function public.lb_list_api_tokens(text) to anon, authenticated;
-grant execute on function public.lb_create_api_token(text, text) to anon, authenticated;
-grant execute on function public.lb_delete_api_token(text, uuid) to anon, authenticated;
-grant execute on function public.lb_ingest_webhook(text, text, text, text[], boolean) to anon, authenticated;
+-- Ask PostgREST to reload its schema cache immediately
+NOTIFY pgrst, 'reload schema';
