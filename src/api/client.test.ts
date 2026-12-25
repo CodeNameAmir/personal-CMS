@@ -699,3 +699,54 @@ test('PGRST202 schema error message references the active provider (Arianet vs S
   }
 });
 
+test('importLogs pre-creates missing tags with exported colors before calling lb_import_logs', async () => {
+  setActiveCloudProvider('arianet');
+  sessionStorageMock.setItem('logbook_static_session_token_arianet', 'lbs_aria_imp');
+
+  const mock = mockFetchSequence((call) => {
+    if (call.url.endsWith('/rest/v1/rpc/lb_create_or_get_tag')) {
+      return { body: { id: 't-new', name: call.body.p_name, color: call.body.p_color } };
+    }
+    if (call.url.endsWith('/rest/v1/rpc/lb_import_logs')) {
+      return { body: { imported: 1, skipped: 0, failed: 0, errors: [] } };
+    }
+    return { status: 404, body: { message: `Unexpected ${call.url}` } };
+  });
+
+  try {
+    const exportedJson = JSON.stringify({
+      version: 1,
+      tags: [
+        { name: 'existing-tag', color: '#ef4444' },
+        { name: 'custom-tag', color: '#ec4899' },
+      ],
+      logs: [
+        {
+          message: 'Imported with colored tags',
+          category_name: 'General',
+          tags: ['existing-tag', 'custom-tag', 'plain-tag'],
+          pinned: false,
+        },
+      ],
+    });
+
+    await importLogs('json', { content: exportedJson }, [
+      { id: 't-1', name: 'existing-tag', color: '#10b981' },
+    ]);
+
+    assert.equal(mock.calls.length, 2);
+    assert.ok(mock.calls[0].url.endsWith('/rest/v1/rpc/lb_create_or_get_tag'));
+    assert.deepEqual(mock.calls[0].body, {
+      p_token: 'lbs_aria_imp',
+      p_name: 'custom-tag',
+      p_color: '#ec4899',
+    });
+
+    assert.ok(mock.calls[1].url.endsWith('/rest/v1/rpc/lb_import_logs'));
+    const records = mock.calls[1].body.p_records as Array<{ tags: string[] }>;
+    assert.deepEqual(records[0].tags, ['existing-tag', 'custom-tag', 'plain-tag']);
+  } finally {
+    mock.restore();
+  }
+});
+

@@ -108,15 +108,37 @@ test('CSV and JSON roundtrip preserves pinned status, category, and tags', () =>
   assert.equal(parsedCsv.records.length, 2);
   assert.equal(parsedCsv.records[1].pinned, true);
   assert.deepEqual(parsedCsv.records[0].tags, ['nginx', 'prod']);
+  assert.deepEqual(parsedCsv.tagColors, {
+    nginx: '#3b82f6',
+    prod: '#f59e0b',
+    backup: '#10b981',
+  });
 
   const json = serializeLogsToJSON(sampleLogs, sampleCategories);
+  const rawJson = JSON.parse(json) as {
+    tags: Array<{ name: string; color: string }>;
+    logs: Array<{ tags: string[] }>;
+  };
+  assert.deepEqual(rawJson.tags, [
+    { name: 'nginx', color: '#3b82f6' },
+    { name: 'prod', color: '#f59e0b' },
+    { name: 'backup', color: '#10b981' },
+  ]);
+  assert.deepEqual(rawJson.logs[0].tags, ['nginx', 'prod']);
+
   const parsedJson = parseImportJSON(json);
   assert.equal(parsedJson.errors.length, 0);
   assert.equal(parsedJson.records.length, 2);
   assert.equal(parsedJson.records[1].category, 'API');
+  assert.deepEqual(parsedJson.tagColors, {
+    nginx: '#3b82f6',
+    prod: '#f59e0b',
+    backup: '#10b981',
+  });
 
   const selectedJson = JSON.parse(serializeSelectedLogsToJSON([sampleLogs[0]], sampleCategories)) as {
     categories: Array<{ name: string }>;
+    tags: Array<{ name: string; color: string }>;
     logs: Array<{ id: string }>;
   };
   assert.equal(selectedJson.logs.length, 1);
@@ -124,6 +146,41 @@ test('CSV and JSON roundtrip preserves pinned status, category, and tags', () =>
     selectedJson.categories.map((c) => c.name),
     ['Deployment']
   );
+  assert.deepEqual(selectedJson.tags, [
+    { name: 'nginx', color: '#3b82f6' },
+    { name: 'prod', color: '#f59e0b' },
+  ]);
+});
+
+test('parseImportJSON reads tag colors from top-level tags, tag_colors map, and tag objects while ignoring invalid colors', () => {
+  const parsed = parseImportJSON(
+    JSON.stringify({
+      tags: [
+        { name: 'alpha', color: '#10B981' },
+        { name: 'bad', color: 'not-a-color' },
+      ],
+      logs: [
+        {
+          message: 'Row 1',
+          tags: [
+            { name: 'beta', color: '#ec4899' },
+            { name: 'alpha', color: '#000000' },
+          ],
+          tag_colors: {
+            gamma: '#8b5cf6',
+            invalid: 'red; url(evil)',
+          },
+        },
+      ],
+    })
+  );
+  assert.equal(parsed.errors.length, 0);
+  assert.deepEqual(parsed.records[0].tags, ['beta', 'alpha']);
+  assert.deepEqual(parsed.tagColors, {
+    alpha: '#10b981',
+    beta: '#ec4899',
+    gamma: '#8b5cf6',
+  });
 });
 
 test('computeLogStats calculates category, tag, and pinned totals accurately', () => {

@@ -28,6 +28,7 @@ import {
   filterAndSortLogs,
   MAX_IMPORT_BYTES,
   MAX_IMPORT_RECORDS,
+  normalizeTagName,
   parseImportCSV,
   parseImportJSON,
   serializeLogsToCSV,
@@ -1381,7 +1382,8 @@ export async function downloadExportLogs(
 
 export async function importLogs(
   format: 'json' | 'csv',
-  input: { file?: File; content?: string }
+  input: { file?: File; content?: string },
+  existingTags?: Tag[]
 ): Promise<ImportResult> {
   if (input.file && input.file.size > MAX_IMPORT_BYTES) {
     throw new ApiError('Import file exceeds 1 MB limit.', 400);
@@ -1417,6 +1419,25 @@ export async function importLogs(
   }
 
   const cfg = await fetchConfig();
+
+  // Pre-create any missing tags with their exported colors before lb_import_logs runs
+  // (lb_import_logs falls back to '#64748b' when creating tags it does not yet know about).
+  const existingTagSet = new Set(
+    (existingTags || []).map((tag) => normalizeTagName(tag.name) || tag.name.trim().toLowerCase())
+  );
+  for (const tagName of uniqueTags) {
+    const key = normalizeTagName(tagName) || tagName.trim().toLowerCase();
+    const color = parsed.tagColors[key];
+    if (!color || existingTagSet.has(key)) continue;
+    try {
+      await createTag(tagName, color);
+    } catch (err) {
+      if (err instanceof ApiError && (err.status === 401 || err.code === 'UNAUTHORIZED')) {
+        throw err;
+      }
+    }
+  }
+
   const res = cfg.bffEnabled
     ? await callBff<ImportResult>('/api/logs/import', {
         method: 'POST',

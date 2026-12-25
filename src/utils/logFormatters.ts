@@ -134,12 +134,22 @@ export interface ParsedImportRecord {
   created_at?: string;
 }
 
+function recordTagColor(map: Record<string, string>, rawName: string, rawColor: unknown): void {
+  if (typeof rawColor !== 'string' || !isValidHexColor(rawColor)) return;
+  const normalized = normalizeTagName(rawName);
+  if (!normalized || map[normalized]) return;
+  map[normalized] = rawColor.trim().toLowerCase();
+}
+
 /**
  * Parses JSON import payload (accepts either LogEntry[] or { logs: [...] }).
  */
-export function parseImportJSON(content: string): { records: ParsedImportRecord[]; errors: string[] } {
+export function parseImportJSON(
+  content: string
+): { records: ParsedImportRecord[]; errors: string[]; tagColors: Record<string, string> } {
+  const tagColors: Record<string, string> = {};
   if (new Blob([content]).size > MAX_IMPORT_BYTES) {
-    return { records: [], errors: ['Import payload exceeds 1 MB limit'] };
+    return { records: [], errors: ['Import payload exceeds 1 MB limit'], tagColors };
   }
 
   const errors: string[] = [];
@@ -147,7 +157,7 @@ export function parseImportJSON(content: string): { records: ParsedImportRecord[
   try {
     parsed = JSON.parse(content);
   } catch {
-    return { records: [], errors: ['Invalid JSON syntax'] };
+    return { records: [], errors: ['Invalid JSON syntax'], tagColors };
   }
 
   const rawItems = Array.isArray(parsed)
@@ -157,14 +167,31 @@ export function parseImportJSON(content: string): { records: ParsedImportRecord[
       : null;
 
   if (!rawItems) {
-    return { records: [], errors: ['JSON must be an array of logs or an object with a "logs" array'] };
+    return {
+      records: [],
+      errors: ['JSON must be an array of logs or an object with a "logs" array'],
+      tagColors,
+    };
   }
 
   if (rawItems.length > MAX_IMPORT_RECORDS) {
     return {
       records: [],
       errors: [`Import is limited to ${MAX_IMPORT_RECORDS} records per request (found ${rawItems.length})`],
+      tagColors,
     };
+  }
+
+  // Extract optional top-level tags metadata ({ tags: [{ name, color }] })
+  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    const topTags = (parsed as { tags?: unknown }).tags;
+    if (Array.isArray(topTags)) {
+      for (const item of topTags) {
+        if (item && typeof item === 'object' && typeof (item as { name?: unknown }).name === 'string') {
+          recordTagColor(tagColors, (item as { name: string }).name, (item as { color?: unknown }).color);
+        }
+      }
+    }
   }
 
   const records: ParsedImportRecord[] = [];
@@ -196,13 +223,21 @@ export function parseImportJSON(content: string): { records: ParsedImportRecord[
         .map((t) => {
           if (typeof t === 'string') return normalizeTagName(t);
           if (t && typeof t === 'object' && typeof (t as { name?: unknown }).name === 'string') {
-            return normalizeTagName((t as { name: string }).name);
+            const tagObj = t as { name: string; color?: unknown };
+            recordTagColor(tagColors, tagObj.name, tagObj.color);
+            return normalizeTagName(tagObj.name);
           }
           return '';
         })
         .filter(Boolean);
     } else if (typeof obj.tags === 'string') {
       tags = parseTagInput(obj.tags);
+    }
+
+    if (obj.tag_colors && typeof obj.tag_colors === 'object' && !Array.isArray(obj.tag_colors)) {
+      for (const [tagName, tagColor] of Object.entries(obj.tag_colors as Record<string, unknown>)) {
+        recordTagColor(tagColors, tagName, tagColor);
+      }
     }
 
     const uniqueTags = Array.from(new Set(tags)).slice(0, MAX_TAGS_PER_LOG);
@@ -236,7 +271,7 @@ export function parseImportJSON(content: string): { records: ParsedImportRecord[
     });
   });
 
-  return { records, errors };
+  return { records, errors, tagColors };
 }
 
 /**
@@ -292,31 +327,36 @@ export function parseCSVRows(csvText: string): string[][] {
   return rows.filter((r) => r.some((cell) => cell.trim().length > 0));
 }
 
-export function parseImportCSV(content: string): { records: ParsedImportRecord[]; errors: string[] } {
+export function parseImportCSV(
+  content: string
+): { records: ParsedImportRecord[]; errors: string[]; tagColors: Record<string, string> } {
+  const tagColors: Record<string, string> = {};
   if (new Blob([content]).size > MAX_IMPORT_BYTES) {
-    return { records: [], errors: ['Import payload exceeds 1 MB limit'] };
+    return { records: [], errors: ['Import payload exceeds 1 MB limit'], tagColors };
   }
 
   const rows = parseCSVRows(content);
   if (rows.length < 2) {
-    return { records: [], errors: ['CSV must include a header row and at least one data row'] };
+    return { records: [], errors: ['CSV must include a header row and at least one data row'], tagColors };
   }
 
   if (rows.length - 1 > MAX_IMPORT_RECORDS) {
     return {
       records: [],
       errors: [`Import is limited to ${MAX_IMPORT_RECORDS} records per request (found ${rows.length - 1})`],
+      tagColors,
     };
   }
 
   const headers = rows[0].map((h) => h.trim().toLowerCase());
   const msgIdx = headers.indexOf('message');
   if (msgIdx === -1) {
-    return { records: [], errors: ['CSV header must include a "message" column'] };
+    return { records: [], errors: ['CSV header must include a "message" column'], tagColors };
   }
 
   const catIdx = headers.findIndex((h) => h === 'category' || h === 'category_name');
   const tagsIdx = headers.indexOf('tags');
+  const tagColorsIdx = headers.indexOf('tag_colors');
   const pinnedIdx = headers.indexOf('pinned');
   const createdIdx = headers.indexOf('created_at');
 
@@ -345,6 +385,16 @@ export function parseImportCSV(content: string): { records: ParsedImportRecord[]
           .filter(Boolean)
       )
     ).slice(0, MAX_TAGS_PER_LOG);
+
+    if (tagColorsIdx >= 0 && row[tagColorsIdx]) {
+      const pairs = row[tagColorsIdx].split(/[;|,]+/);
+      for (const pair of pairs) {
+        const sepIdx = pair.lastIndexOf(':');
+        if (sepIdx > 0) {
+          recordTagColor(tagColors, pair.slice(0, sepIdx), pair.slice(sepIdx + 1));
+        }
+      }
+    }
 
     const pinnedRaw = pinnedIdx >= 0 ? (row[pinnedIdx] || '').trim().toLowerCase() : '';
     let pinned = false;
@@ -378,7 +428,7 @@ export function parseImportCSV(content: string): { records: ParsedImportRecord[]
     });
   }
 
-  return { records, errors };
+  return { records, errors, tagColors };
 }
 
 function escapeCSVCell(value: string): string {
@@ -391,7 +441,7 @@ function escapeCSVCell(value: string): string {
 }
 
 export function serializeLogsToCSV(logs: LogEntry[]): string {
-  const header = ['id', 'category', 'tags', 'pinned', 'message', 'created_at', 'updated_at'];
+  const header = ['id', 'category', 'tags', 'tag_colors', 'pinned', 'message', 'created_at', 'updated_at'];
   const lines = [header.join(',')];
 
   for (const log of logs) {
@@ -399,6 +449,7 @@ export function serializeLogsToCSV(logs: LogEntry[]): string {
       log.id,
       log.category_name || 'General',
       log.tags.map((t) => t.name).join('; '),
+      log.tags.map((t) => `${t.name}:${safeHexColor(t.color)}`).join('; '),
       log.pinned ? 'true' : 'false',
       log.message,
       log.created_at,
@@ -411,11 +462,22 @@ export function serializeLogsToCSV(logs: LogEntry[]): string {
 }
 
 export function serializeLogsToJSON(logs: LogEntry[], categories: Category[]): string {
+  const tagMap = new Map<string, { name: string; color: string }>();
+  for (const log of logs) {
+    for (const tag of log.tags) {
+      const key = normalizeTagName(tag.name) || tag.name.trim().toLowerCase();
+      if (key && !tagMap.has(key)) {
+        tagMap.set(key, { name: tag.name, color: safeHexColor(tag.color) });
+      }
+    }
+  }
+
   return JSON.stringify(
     {
       exported_at: new Date().toISOString(),
       version: 1,
       categories: categories.map((c) => ({ name: c.name, color: c.color })),
+      tags: Array.from(tagMap.values()),
       logs: logs.map((l) => ({
         id: l.id,
         category_name: l.category_name,

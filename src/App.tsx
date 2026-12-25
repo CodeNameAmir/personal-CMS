@@ -728,7 +728,7 @@ export default function App() {
     format: 'json' | 'csv',
     input: { file?: File; content?: string }
   ): Promise<ImportResult> => {
-    const res = await importLogs(format, input);
+    const res = await importLogs(format, input, tags);
     await loadWorkspaceData();
     if (res.imported > 0) {
       pushToast(
