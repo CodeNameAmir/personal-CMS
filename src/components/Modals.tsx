@@ -61,6 +61,14 @@ import {
   parseTagInput,
   safeHexColor,
 } from '../utils/logFormatters';
+import {
+  getFocusableElements,
+  getShortcutKey,
+  isEditableTarget,
+  isPlainKeyEvent,
+  isSubmitCombo,
+  trapFocusInContainer,
+} from '../utils/keyboard';
 
 interface ModalShellProps {
   title: string;
@@ -83,10 +91,49 @@ const ModalShell: React.FC<ModalShellProps> = ({
   children,
   footer,
 }) => {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+
   useEffect(() => {
-    if (!closeOnEscape) return;
+    previousFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const container = dialogRef.current;
+    if (container) {
+      const autoFocusEl = container.querySelector<HTMLElement>('[data-autofocus]');
+      if (autoFocusEl) {
+        autoFocusEl.focus();
+      } else {
+        const focusable = getFocusableElements(container);
+        if (focusable.length > 0) {
+          focusable[0].focus();
+        } else {
+          container.focus();
+        }
+      }
+    }
+    return () => {
+      const prev = previousFocusRef.current;
+      if (prev && prev.isConnected) {
+        prev.focus();
+      }
+    };
+  }, []);
+
+  useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      const container = dialogRef.current;
+      if (!container) return;
+      const allDialogs = document.querySelectorAll('[role="dialog"]');
+      const isTopmost = allDialogs.length === 0 || allDialogs[allDialogs.length - 1] === container.parentElement;
+      if (!isTopmost) return;
+
+      if (e.key === 'Tab') {
+        trapFocusInContainer(e, container);
+        return;
+      }
+      if (closeOnEscape && e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -101,7 +148,9 @@ const ModalShell: React.FC<ModalShellProps> = ({
     >
       <div className="fixed inset-0" onClick={onClose} aria-hidden="true" />
       <div
-        className={`relative z-10 w-full ${maxWidth} max-h-[90vh] flex flex-col rounded-[14px] border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-[0_24px_60px_rgba(0,0,0,0.45)] overflow-hidden`}
+        ref={dialogRef}
+        tabIndex={-1}
+        className={`relative z-10 w-full ${maxWidth} max-h-[90vh] flex flex-col rounded-[14px] border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-[0_24px_60px_rgba(0,0,0,0.45)] overflow-hidden outline-none`}
       >
         <div className="flex items-center justify-between px-[22px] pt-[20px] pb-[14px] border-b border-[var(--border-hairline)]">
           <h2 className="text-[1.05rem] font-bold text-[var(--text-primary)]">{title}</h2>
@@ -172,6 +221,7 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
         <>
           <button
             type="button"
+            data-autofocus
             disabled={confirming}
             onClick={onCancel}
             className="px-4 py-1.5 text-xs font-medium rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-canvas)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
@@ -336,20 +386,39 @@ export const LogEditorModal: React.FC<LogEditorModalProps> = ({
             type="submit"
             form="log-editor-form"
             disabled={saving}
-            className="px-4 py-2 text-xs font-medium rounded-lg bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] disabled:opacity-50 transition-colors"
+            aria-keyshortcuts="Control+Enter Meta+Enter"
+            className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium rounded-lg bg-[var(--accent)] text-white hover:bg-[var(--accent-hover)] disabled:opacity-50 transition-colors"
           >
-            {saving ? t('saving') : t('saveLog')}
+            <span>{saving ? t('saving') : t('saveLog')}</span>
+            <kbd
+              aria-hidden="true"
+              dir="ltr"
+              className="hidden sm:inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-mono bg-white/15 text-white/90 leading-none"
+            >
+              Ctrl+↵
+            </kbd>
           </button>
         </>
       }
     >
-      <form id="log-editor-form" onSubmit={handleSubmit} className="space-y-4">
+      <form
+        id="log-editor-form"
+        onSubmit={handleSubmit}
+        onKeyDown={(e) => {
+          if (isSubmitCombo(e) && !saving) {
+            e.preventDefault();
+            (e.currentTarget as HTMLFormElement).requestSubmit();
+          }
+        }}
+        className="space-y-4"
+      >
         <div>
           <label htmlFor="log-msg-input" className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5">
             {t('messageLabel')}
           </label>
           <textarea
             id="log-msg-input"
+            data-autofocus
             dir="auto"
             rows={5}
             maxLength={MAX_LOG_MESSAGE_LENGTH}
@@ -491,6 +560,29 @@ export const LogDetailModal: React.FC<LogDetailModalProps> = ({
     setCopiedDetail(true);
     window.setTimeout(() => setCopiedDetail(false), 1800);
   };
+
+  useEffect(() => {
+    if (!closeOnEscape) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (!isPlainKeyEvent(e) || isEditableTarget(e.target)) return;
+      const key = getShortcutKey(e);
+      if (key === 'e') {
+        e.preventDefault();
+        onEdit(log);
+      } else if (key === 'p') {
+        e.preventDefault();
+        onTogglePin(log);
+      } else if (key === 'c') {
+        e.preventDefault();
+        handleCopyDetail();
+      } else if (e.key === 'Delete') {
+        e.preventDefault();
+        onDelete(log);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [closeOnEscape, log, onEdit, onTogglePin, onDelete]);
 
   return (
     <ModalShell
@@ -733,6 +825,7 @@ export const TaxonomyModal: React.FC<TaxonomyModalProps> = ({
             )}
             <input
               id="tax-name"
+              data-autofocus
               type="text"
               maxLength={kind === 'category' ? MAX_CATEGORY_NAME_LENGTH : 32}
               value={name}
@@ -2086,3 +2179,83 @@ export const AccountModal: React.FC<AccountModalProps> = ({
     </ModalShell>
   );
 };
+
+/* ---------------- Keyboard Shortcuts Modal ---------------- */
+interface KeyboardShortcutsModalProps {
+  lang: Language;
+  onClose: () => void;
+}
+
+export const KeyboardShortcutsModal: React.FC<KeyboardShortcutsModalProps> = ({ lang, onClose }) => {
+  const t = getTranslator(lang);
+
+  const groups: Array<{
+    title: string;
+    items: Array<{ keys: string[]; label: string }>;
+  }> = [
+    {
+      title: t('shortcutsGroupNavigation'),
+      items: [
+        { keys: ['/', 'Ctrl+K'], label: t('shortcutSearch') },
+        { keys: ['J / ↓', 'K / ↑'], label: t('shortcutMoveRow') },
+        { keys: ['[', ']'], label: t('shortcutChangePage') },
+        { keys: ['1', '2'], label: t('shortcutSwitchViews') },
+      ],
+    },
+    {
+      title: t('shortcutsGroupLogs'),
+      items: [
+        { keys: ['Enter'], label: t('shortcutOpenLog') },
+        { keys: ['E'], label: t('shortcutEditLog') },
+        { keys: ['P'], label: t('shortcutPinLog') },
+        { keys: ['X'], label: t('shortcutSelectLog') },
+        { keys: ['C'], label: t('shortcutCopyLog') },
+        { keys: ['Delete'], label: t('shortcutDeleteLog') },
+      ],
+    },
+    {
+      title: t('shortcutsGroupWorkspace'),
+      items: [
+        { keys: ['N'], label: t('shortcutNewLog') },
+        { keys: ['Ctrl+↵'], label: t('shortcutSaveModal') },
+        { keys: ['F'], label: t('shortcutTogglePinned') },
+        { keys: ['R'], label: t('shortcutRefresh') },
+        { keys: ['Esc'], label: t('shortcutEscape') },
+        { keys: ['?'], label: t('shortcutHelp') },
+      ],
+    },
+  ];
+
+  return (
+    <ModalShell
+      title={t('keyboardShortcuts')}
+      closeLabel={t('closeModal')}
+      onClose={onClose}
+      maxWidth="max-w-lg"
+    >
+      <div className="space-y-5">
+        {groups.map((group) => (
+          <div key={group.title} className="space-y-2">
+            <h3 className="text-xs font-medium text-[var(--text-muted)]">{group.title}</h3>
+            <div className="rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] divide-y divide-[var(--border-hairline)]">
+              {group.items.map((item) => (
+                <div key={item.label} className="flex items-center justify-between gap-4 px-3 py-2 text-xs">
+                  <span className="text-[var(--text-primary)]">{item.label}</span>
+                  <div dir="ltr" className="flex items-center gap-1 shrink-0">
+                    {item.keys.map((k, idx) => (
+                      <React.Fragment key={k}>
+                        {idx > 0 && <span className="text-[var(--text-muted)] text-[10px]">/</span>}
+                        <kbd className="kbd-cap">{k}</kbd>
+                      </React.Fragment>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        ))}
+      </div>
+    </ModalShell>
+  );
+};
+

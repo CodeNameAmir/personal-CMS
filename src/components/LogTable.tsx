@@ -56,6 +56,8 @@ interface LogTableProps {
   onNewLog: () => void;
   hasActiveFilters: boolean;
   onClearFilters: () => void;
+  activeRowIndex?: number;
+  onActiveRowIndexChange?: (index: number) => void;
 }
 
 type BulkPopover = 'cat' | 'tag' | 'export' | null;
@@ -89,6 +91,8 @@ export const LogTable: React.FC<LogTableProps> = ({
   onNewLog,
   hasActiveFilters,
   onClearFilters,
+  activeRowIndex = -1,
+  onActiveRowIndexChange,
 }) => {
   const t = getTranslator(lang);
   const [openMenu, setOpenMenu] = useState<{
@@ -147,13 +151,16 @@ export const LogTable: React.FC<LogTableProps> = ({
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpenBulkPop(null);
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setOpenBulkPop(null);
+      }
     };
     document.addEventListener('mousedown', onPointerDown);
-    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
     return () => {
       document.removeEventListener('mousedown', onPointerDown);
-      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keydown', onKeyDown, true);
     };
   }, [openBulkPop]);
 
@@ -161,17 +168,28 @@ export const LogTable: React.FC<LogTableProps> = ({
     if (!openMenu) return;
     const close = () => setOpenMenu(null);
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') close();
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        close();
+      }
     };
-    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
     window.addEventListener('scroll', close, true);
     window.addEventListener('resize', close);
     return () => {
-      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keydown', onKeyDown, true);
       window.removeEventListener('scroll', close, true);
       window.removeEventListener('resize', close);
     };
   }, [openMenu]);
+
+  useEffect(() => {
+    if (activeRowIndex < 0 || activeRowIndex >= logs.length) return;
+    const el = document.querySelector<HTMLElement>(`[data-log-row-index="${activeRowIndex}"]`);
+    if (el && el.offsetParent !== null) {
+      el.scrollIntoView({ block: 'nearest' });
+    }
+  }, [activeRowIndex, logs.length]);
 
   const selectedLogs = logs.filter((l) => selectedIds.includes(l.id));
   const allSelectedPinned = selectedLogs.length > 0 && selectedLogs.every((l) => l.pinned);
@@ -572,17 +590,24 @@ export const LogTable: React.FC<LogTableProps> = ({
                 <tbody className="text-[0.84rem]">
                   {logs.map((log, idx) => {
                     const isSelected = selectedIds.includes(log.id);
+                    const isActive = idx === activeRowIndex;
                     const isMenuOpen = openMenu?.log.id === log.id;
                     const isLast = idx === logs.length - 1;
                     return (
                       <tr
                         key={log.id}
+                        data-log-row-index={idx}
+                        data-active={isActive ? 'true' : undefined}
+                        aria-selected={isActive || isSelected}
+                        onFocus={() => onActiveRowIndexChange?.(idx)}
                         className={`h-[50.67px] transition-colors ${
                           !isLast ? 'border-b border-[var(--border-hairline)]' : ''
                         } ${
-                          log.pinned
-                            ? 'bg-[var(--pin-surface)] hover:bg-[var(--bg-hover)]'
-                            : 'hover:bg-[var(--bg-hover)]'
+                          isActive
+                            ? 'bg-[var(--bg-hover)] shadow-[inset_2px_0_0_var(--accent)] rtl:shadow-[inset_-2px_0_0_var(--accent)]'
+                            : log.pinned
+                              ? 'bg-[var(--pin-surface)] hover:bg-[var(--bg-hover)]'
+                              : 'hover:bg-[var(--bg-hover)]'
                         }`}
                       >
                         <td className="py-[11px] px-3 align-middle">
@@ -691,13 +716,20 @@ export const LogTable: React.FC<LogTableProps> = ({
 
             {/* Mobile card layout matching reference HTML */}
             <div className="md:hidden p-3 flex flex-col gap-[10px]">
-              {logs.map((log) => {
+              {logs.map((log, idx) => {
                 const isSelected = selectedIds.includes(log.id);
+                const isActive = idx === activeRowIndex;
                 return (
                   <div
                     key={log.id}
+                    data-active={isActive ? 'true' : undefined}
+                    onFocus={() => onActiveRowIndexChange?.(idx)}
                     className={`rounded-[10px] border bg-[var(--bg-elevated)] p-3 ${
-                      log.pinned ? 'border-amber-500/45' : 'border-[var(--border-hairline)]'
+                      isActive
+                        ? 'border-[var(--accent)]'
+                        : log.pinned
+                          ? 'border-amber-500/45'
+                          : 'border-[var(--border-hairline)]'
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2 mb-2">

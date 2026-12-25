@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Check,
   ChevronDown,
+  Keyboard,
   LogOut,
   Menu,
   Pin,
@@ -45,6 +46,7 @@ import { LogTable } from './components/LogTable';
 import {
   AccountModal,
   ConfirmModal,
+  KeyboardShortcutsModal,
   LogDetailModal,
   LogEditorModal,
   TaxonomyModal,
@@ -71,6 +73,13 @@ import {
   resolveAuthRoute,
 } from './utils/authRouteGuard';
 import { getProviderSchemaHintKeys } from './utils/cloudProvider';
+import {
+  getShortcutKey,
+  hasOpenDialog,
+  isEditableTarget,
+  isPlainKeyEvent,
+  nextActiveRowIndex,
+} from './utils/keyboard';
 import { serializeSelectedLogsToJSON } from './utils/logFormatters';
 
 const EMPTY_FILTERS: LogFilters = {
@@ -200,7 +209,9 @@ export default function App() {
     item: Category | Tag | null;
   } | null>(null);
   const [accountModalOpen, setAccountModalOpen] = useState(false);
+  const [shortcutsModalOpen, setShortcutsModalOpen] = useState(false);
   const [pendingDelete, setPendingDelete] = useState<PendingDeleteState>(null);
+  const [activeRowIndex, setActiveRowIndex] = useState<number>(-1);
   const [supabaseSqlPrompt, setSupabaseSqlPrompt] = useState<string | null>(null);
 
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -468,29 +479,168 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [searchDraft]);
 
-  // Keyboard shortcuts: '/' focuses search, 'n' opens New Log when not typing
+  useEffect(() => {
+    setActiveRowIndex((prev) => (prev >= pagedLogs.length ? pagedLogs.length - 1 : prev));
+  }, [pagedLogs.length]);
+
+  useEffect(() => {
+    setActiveRowIndex(-1);
+  }, [activeTab, page]);
+
+  // Layout-independent keyboard shortcuts (safe with English & Persian keyboard layouts)
   useEffect(() => {
     if (!user || user.must_change_password) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      const inInput =
-        target?.tagName === 'INPUT' ||
-        target?.tagName === 'TEXTAREA' ||
-        target?.tagName === 'SELECT' ||
-        target?.isContentEditable;
-      if (inInput) return;
+    const totalPages = Math.max(1, Math.ceil(totalLogsCount / pageSize));
 
-      if (e.key === '/' || ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k')) {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (hasOpenDialog()) return;
+
+      // Ctrl/Cmd+K focuses search from anywhere outside modals
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && getShortcutKey(e) === 'k') {
         e.preventDefault();
-        searchInputRef.current?.focus();
-      } else if (e.key.toLowerCase() === 'n') {
+        if (activeTab !== 'logs') setActiveTab('logs');
+        window.setTimeout(() => searchInputRef.current?.focus(), 0);
+        return;
+      }
+
+      // Escape inside search clears draft first, otherwise blurs
+      if (e.key === 'Escape' && e.target === searchInputRef.current) {
+        e.preventDefault();
+        if (searchDraft) {
+          setSearchDraft('');
+        } else {
+          searchInputRef.current?.blur();
+        }
+        return;
+      }
+
+      if (isEditableTarget(e.target)) return;
+
+      if (e.key === 'Escape') {
+        if (userMenuOpen) {
+          e.preventDefault();
+          setUserMenuOpen(false);
+        } else if (selectedIds.length > 0) {
+          e.preventDefault();
+          setSelectedIds([]);
+        } else if (activeRowIndex >= 0) {
+          e.preventDefault();
+          setActiveRowIndex(-1);
+        }
+        return;
+      }
+
+      if (!isPlainKeyEvent(e)) return;
+
+      const key = getShortcutKey(e);
+      if (key === '?') {
+        e.preventDefault();
+        setShortcutsModalOpen(true);
+        return;
+      }
+      if (key === '/') {
+        e.preventDefault();
+        if (activeTab !== 'logs') setActiveTab('logs');
+        window.setTimeout(() => searchInputRef.current?.focus(), 0);
+        return;
+      }
+      if (key === 'n') {
         e.preventDefault();
         setEditingLog(null);
+        return;
+      }
+      if (key === 'r') {
+        e.preventDefault();
+        handleManualRefresh();
+        return;
+      }
+      if (key === '1') {
+        e.preventDefault();
+        setActiveTab('logs');
+        return;
+      }
+      if (key === '2') {
+        e.preventDefault();
+        setActiveTab('stats');
+        return;
+      }
+
+      if (activeTab !== 'logs') return;
+
+      if (key === 'f') {
+        e.preventDefault();
+        setPage(1);
+        setSelectedIds([]);
+        setFilters((prev) => ({ ...prev, pinnedOnly: !prev.pinnedOnly }));
+        return;
+      }
+      if (key === '[' && page > 1) {
+        e.preventDefault();
+        setPage((p) => Math.max(1, p - 1));
+        return;
+      }
+      if (key === ']' && page < totalPages) {
+        e.preventDefault();
+        setPage((p) => Math.min(totalPages, p + 1));
+        return;
+      }
+
+      if (pagedLogs.length === 0) return;
+
+      if (key === 'j' || e.key === 'ArrowDown') {
+        e.preventDefault();
+        setActiveRowIndex((prev) => nextActiveRowIndex(prev, 1, pagedLogs.length));
+        return;
+      }
+      if (key === 'k' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        setActiveRowIndex((prev) => nextActiveRowIndex(prev, -1, pagedLogs.length));
+        return;
+      }
+
+      const activeLog = activeRowIndex >= 0 ? pagedLogs[activeRowIndex] : undefined;
+      if (!activeLog) return;
+
+      if (e.key === 'Enter') {
+        const el = e.target as HTMLElement | null;
+        if (el?.tagName === 'BUTTON' || el?.tagName === 'A') return;
+        e.preventDefault();
+        setDetailLog(activeLog);
+      } else if (key === 'e') {
+        e.preventDefault();
+        setEditingLog(activeLog);
+      } else if (key === 'p') {
+        e.preventDefault();
+        void handleTogglePin(activeLog);
+      } else if (key === 'x') {
+        e.preventDefault();
+        setSelectedIds((prev) =>
+          prev.includes(activeLog.id)
+            ? prev.filter((id) => id !== activeLog.id)
+            : [...prev, activeLog.id]
+        );
+      } else if (key === 'c') {
+        e.preventDefault();
+        void handleCopyText(activeLog.message);
+      } else if (e.key === 'Delete') {
+        e.preventDefault();
+        handleRequestDeleteLog(activeLog);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [user]);
+  }, [
+    user,
+    activeTab,
+    page,
+    pageSize,
+    totalLogsCount,
+    pagedLogs,
+    activeRowIndex,
+    searchDraft,
+    userMenuOpen,
+    selectedIds.length,
+  ]);
 
   const handleFilterChange = (patch: Partial<LogFilters>) => {
     setPage(1);
@@ -924,6 +1074,20 @@ export default function App() {
                       <Settings className="w-[14px] h-[14px] text-[var(--text-secondary)]" />
                       <span>{t('settings')}</span>
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setUserMenuOpen(false);
+                        setShortcutsModalOpen(true);
+                      }}
+                      className="w-full flex items-center justify-between gap-2 px-[10px] py-[8px] rounded-[6px] text-[0.82rem] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] text-start"
+                    >
+                      <span className="inline-flex items-center gap-2">
+                        <Keyboard className="w-[14px] h-[14px] text-[var(--text-secondary)]" />
+                        <span>{t('keyboardShortcuts')}</span>
+                      </span>
+                      <kbd aria-hidden="true" dir="ltr" className="kbd-cap">?</kbd>
+                    </button>
                     <div className="h-px bg-[var(--border-hairline)] my-1" />
                     <button
                       type="button"
@@ -978,8 +1142,18 @@ export default function App() {
                     onChange={(e) => setSearchDraft(e.target.value)}
                     placeholder={t('searchPlaceholder')}
                     aria-label={t('searchPlaceholder')}
-                    className="w-full ps-[34px] pe-3 py-[8px] text-[0.84rem] rounded-[8px] bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)]"
+                    aria-keyshortcuts="/ Control+k Meta+k"
+                    className="w-full ps-[34px] pe-10 py-[8px] text-[0.84rem] rounded-[8px] bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)]"
                   />
+                  {!searchDraft && (
+                    <kbd
+                      aria-hidden="true"
+                      dir="ltr"
+                      className="kbd-cap absolute end-2.5 hidden sm:inline-flex pointer-events-none"
+                    >
+                      /
+                    </kbd>
+                  )}
                 </div>
 
                 <div className="flex flex-wrap items-center gap-[10px]">
@@ -1110,6 +1284,8 @@ export default function App() {
                 onNewLog={() => setEditingLog(null)}
                 hasActiveFilters={hasActiveFilters}
                 onClearFilters={handleClearFilters}
+                activeRowIndex={activeRowIndex}
+                onActiveRowIndexChange={setActiveRowIndex}
               />
             </>
           ) : (
@@ -1218,6 +1394,13 @@ export default function App() {
           preview={pendingDelete.kind === 'single_log' ? pendingDelete.log.message : undefined}
           onCancel={() => setPendingDelete(null)}
           onConfirm={handleConfirmDelete}
+        />
+      )}
+
+      {shortcutsModalOpen && (
+        <KeyboardShortcutsModal
+          lang={lang}
+          onClose={() => setShortcutsModalOpen(false)}
         />
       )}
 
