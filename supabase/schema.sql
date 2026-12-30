@@ -1924,6 +1924,205 @@ BEGIN
 END;
 $$;
 
+-- Bulk actions on logs owned by the authenticated session user (public.lb_sessions)
+DROP FUNCTION IF EXISTS public.lb_bulk_logs_action(text, uuid[], text, uuid, text);
+CREATE OR REPLACE FUNCTION public.lb_bulk_logs_action(
+  p_token text,
+  p_ids uuid[],
+  p_action text,
+  p_category_id uuid DEFAULT NULL,
+  p_tag text DEFAULT NULL
+)
+RETURNS integer
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions
+AS $$
+DECLARE
+  v_user public.users%ROWTYPE;
+  v_action text := lower(trim(COALESCE(p_action, '')));
+  v_clean_tag text;
+  v_tag_id uuid;
+  v_affected integer := 0;
+BEGIN
+  v_user := public._lb_require_session(p_token, true);
+
+  IF p_ids IS NULL OR array_length(p_ids, 1) IS NULL THEN
+    RETURN 0;
+  END IF;
+
+  IF v_action = 'pin' THEN
+    UPDATE public.logs
+    SET pinned = true, updated_at = now()
+    WHERE user_id = v_user.id AND id = ANY(p_ids);
+    GET DIAGNOSTICS v_affected = ROW_COUNT;
+    RETURN v_affected;
+  ELSIF v_action = 'unpin' THEN
+    UPDATE public.logs
+    SET pinned = false, updated_at = now()
+    WHERE user_id = v_user.id AND id = ANY(p_ids);
+    GET DIAGNOSTICS v_affected = ROW_COUNT;
+    RETURN v_affected;
+  ELSIF v_action = 'delete' THEN
+    DELETE FROM public.logs
+    WHERE user_id = v_user.id AND id = ANY(p_ids);
+    GET DIAGNOSTICS v_affected = ROW_COUNT;
+    RETURN v_affected;
+  ELSIF v_action = 'category' THEN
+    IF p_category_id IS NOT NULL THEN
+      PERFORM 1 FROM public.categories
+      WHERE id = p_category_id AND user_id = v_user.id;
+      IF NOT FOUND THEN
+        RAISE EXCEPTION 'Category not found.' USING ERRCODE = 'P0002';
+      END IF;
+    END IF;
+    UPDATE public.logs
+    SET category_id = p_category_id, updated_at = now()
+    WHERE user_id = v_user.id AND id = ANY(p_ids);
+    GET DIAGNOSTICS v_affected = ROW_COUNT;
+    RETURN v_affected;
+  ELSIF v_action = 'add_tag' THEN
+    v_clean_tag := trim(regexp_replace(COALESCE(p_tag, ''), '^#+', ''));
+    IF length(v_clean_tag) = 0 OR length(v_clean_tag) > 64 THEN
+      RAISE EXCEPTION 'Tag name must be between 1 and 64 characters.' USING ERRCODE = '22023';
+    END IF;
+
+    SELECT id INTO v_tag_id
+    FROM public.tags
+    WHERE user_id = v_user.id AND lower(name) = lower(v_clean_tag)
+    LIMIT 1;
+
+    IF v_tag_id IS NULL THEN
+      INSERT INTO public.tags (user_id, name, color)
+      VALUES (v_user.id, v_clean_tag, '#64748b')
+      ON CONFLICT (user_id, lower(name)) DO NOTHING
+      RETURNING id INTO v_tag_id;
+
+      IF v_tag_id IS NULL THEN
+        SELECT id INTO v_tag_id
+        FROM public.tags
+        WHERE user_id = v_user.id AND lower(name) = lower(v_clean_tag)
+        LIMIT 1;
+      END IF;
+    END IF;
+
+    INSERT INTO public.log_tags (log_id, tag_id, user_id)
+    SELECT l.id, v_tag_id, v_user.id
+    FROM public.logs l
+    WHERE l.user_id = v_user.id AND l.id = ANY(p_ids)
+    ON CONFLICT (log_id, tag_id) DO NOTHING;
+    GET DIAGNOSTICS v_affected = ROW_COUNT;
+    RETURN v_affected;
+  ELSE
+    RAISE EXCEPTION 'Invalid bulk action.' USING ERRCODE = '22023';
+  END IF;
+END;
+$$;
+
+-- Webhook log ingestion authenticated by hashed API token in public.lb_api_tokens
+DROP FUNCTION IF EXISTS public.lb_ingest_webhook(text, text, text, text[], boolean);
+CREATE OR REPLACE FUNCTION public.lb_ingest_webhook(
+  p_raw_token text,
+  p_message text,
+  p_category text DEFAULT 'Webhook',
+  p_tags text[] DEFAULT '{}'::text[],
+  p_pinned boolean DEFAULT false
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions
+AS $$
+DECLARE
+  v_raw text := trim(COALESCE(p_raw_token, ''));
+  v_message text := trim(COALESCE(p_message, ''));
+  v_category_name text := trim(COALESCE(p_category, ''));
+  v_token_row public.lb_api_tokens%ROWTYPE;
+  v_category_id uuid := NULL;
+  v_log_id uuid;
+BEGIN
+  IF length(v_raw) < 10 THEN
+    RAISE EXCEPTION 'UNAUTHORIZED: Invalid API token.' USING ERRCODE = '42501';
+  END IF;
+
+  SELECT * INTO v_token_row
+  FROM public.lb_api_tokens
+  WHERE token_hash = public._lb_sha256_hex(v_raw)
+  LIMIT 1;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'UNAUTHORIZED: Invalid API token.' USING ERRCODE = '42501';
+  END IF;
+
+  IF length(v_message) = 0 OR length(v_message) > 20000 THEN
+    RAISE EXCEPTION 'Log message must be between 1 and 20000 characters.' USING ERRCODE = '22023';
+  END IF;
+
+  IF length(v_category_name) > 0 THEN
+    v_category_name := left(v_category_name, 64);
+    SELECT id INTO v_category_id
+    FROM public.categories
+    WHERE user_id = v_token_row.user_id AND lower(name) = lower(v_category_name)
+    LIMIT 1;
+
+    IF v_category_id IS NULL THEN
+      INSERT INTO public.categories (user_id, name, color)
+      VALUES (v_token_row.user_id, v_category_name, '#3b82f6')
+      ON CONFLICT (user_id, lower(name)) DO NOTHING
+      RETURNING id INTO v_category_id;
+
+      IF v_category_id IS NULL THEN
+        SELECT id INTO v_category_id
+        FROM public.categories
+        WHERE user_id = v_token_row.user_id AND lower(name) = lower(v_category_name)
+        LIMIT 1;
+      END IF;
+    END IF;
+  END IF;
+
+  INSERT INTO public.logs (user_id, message, category_id, pinned)
+  VALUES (v_token_row.user_id, v_message, v_category_id, COALESCE(p_pinned, false))
+  RETURNING id INTO v_log_id;
+
+  PERFORM public._lb_replace_log_tags_by_name(v_log_id, v_token_row.user_id, p_tags);
+
+  UPDATE public.lb_api_tokens
+  SET last_used_at = now()
+  WHERE id = v_token_row.id;
+
+  RETURN jsonb_build_object('log', public._lb_serialize_log(v_log_id, v_token_row.user_id));
+END;
+$$;
+
+-- Periodic cleanup of expired sessions (service_role ONLY)
+DROP FUNCTION IF EXISTS public.lb_cleanup_expired_sessions(integer);
+CREATE OR REPLACE FUNCTION public.lb_cleanup_expired_sessions(p_batch_size integer DEFAULT 1000)
+RETURNS integer
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions
+AS $$
+DECLARE
+  v_limit integer := GREATEST(1, LEAST(COALESCE(p_batch_size, 1000), 10000));
+  v_deleted integer := 0;
+BEGIN
+  WITH doomed AS (
+    SELECT token_hash
+    FROM public.lb_sessions
+    WHERE expires_at <= now()
+    LIMIT v_limit
+  )
+  DELETE FROM public.lb_sessions s
+  USING doomed d
+  WHERE s.token_hash = d.token_hash;
+  GET DIAGNOSTICS v_deleted = ROW_COUNT;
+  RETURN v_deleted;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.lb_cleanup_expired_sessions(integer) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.lb_cleanup_expired_sessions(integer) TO service_role;
+
 -- -----------------------------------------------------------------------------
 -- 8. Explicit Function Grants (Least Privilege)
 -- -----------------------------------------------------------------------------
@@ -1947,11 +2146,13 @@ REVOKE ALL ON FUNCTION
   public.lb_update_log(text, uuid, text, uuid, boolean, text[], boolean),
   public.lb_delete_log(text, uuid),
   public.lb_toggle_pin(text, uuid),
+  public.lb_bulk_logs_action(text, uuid[], text, uuid, text),
   public.lb_import_logs(text, jsonb),
   public.lb_export_logs(text),
   public.lb_list_api_tokens(text),
   public.lb_create_api_token(text, text),
-  public.lb_delete_api_token(text, uuid)
+  public.lb_delete_api_token(text, uuid),
+  public.lb_ingest_webhook(text, text, text, text[], boolean)
 FROM PUBLIC;
 
 GRANT EXECUTE ON FUNCTION
@@ -1972,11 +2173,13 @@ GRANT EXECUTE ON FUNCTION
   public.lb_update_log(text, uuid, text, uuid, boolean, text[], boolean),
   public.lb_delete_log(text, uuid),
   public.lb_toggle_pin(text, uuid),
+  public.lb_bulk_logs_action(text, uuid[], text, uuid, text),
   public.lb_import_logs(text, jsonb),
   public.lb_export_logs(text),
   public.lb_list_api_tokens(text),
   public.lb_create_api_token(text, text),
-  public.lb_delete_api_token(text, uuid)
+  public.lb_delete_api_token(text, uuid),
+  public.lb_ingest_webhook(text, text, text, text[], boolean)
 TO anon, authenticated;
 
 -- Ask PostgREST to reload its schema cache immediately

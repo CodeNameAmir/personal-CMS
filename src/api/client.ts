@@ -1559,20 +1559,37 @@ export async function bulkLogsAction(payload: {
   category_id?: string | null;
   tag?: string;
 }): Promise<{ affected: number }> {
+  const provider = activeCloudProvider;
+  const epochAtStart = sessionEpoch[provider];
   const cfg = await fetchConfig();
   if (cfg.bffEnabled) {
-    return callBff<{ affected: number }>('/api/logs/bulk', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    });
+    return callBff<{ affected: number }>(
+      '/api/logs/bulk',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      { triggerUnauthorized: true, provider, expectedEpoch: epochAtStart, source: 'lb_bulk_logs_action' }
+    );
   }
-  const affected = await callStaticRpc<number>('lb_bulk_logs_action', {
-    p_token: requireStaticToken(),
-    p_ids: payload.ids,
-    p_action: payload.type,
-    p_category_id: payload.category_id ?? null,
-    p_tag: payload.tag ?? null,
-  });
+  const token = requireStaticToken(provider);
+  const affected = await callStaticRpc<number>(
+    'lb_bulk_logs_action',
+    {
+      p_token: token,
+      p_ids: payload.ids,
+      p_action: payload.type,
+      p_category_id: payload.category_id ?? null,
+      p_tag: payload.tag ?? null,
+    },
+    {
+      triggerUnauthorized: true,
+      provider,
+      failedToken: token,
+      expectedEpoch: epochAtStart,
+      source: 'lb_bulk_logs_action',
+    }
+  );
   return { affected: affected ?? 0 };
 }
 
