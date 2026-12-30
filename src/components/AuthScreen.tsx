@@ -70,6 +70,7 @@ interface GoogleAccountsId {
       size?: 'large' | 'medium' | 'small';
       text?: 'signin_with' | 'signup_with' | 'continue_with' | 'signin';
       shape?: 'rectangular' | 'pill' | 'circle' | 'square';
+      logo_alignment?: 'left' | 'center';
       width?: number;
       locale?: string;
     }
@@ -202,6 +203,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [showLoginPassword, setShowLoginPassword] = useState(false);
 
   // Google Sign-In state
+  const googleWrapperRef = useRef<HTMLDivElement>(null);
   const googleButtonRef = useRef<HTMLDivElement>(null);
   const [googleLoading, setGoogleLoading] = useState(false);
   const [googleError, setGoogleError] = useState<string | null>(null);
@@ -310,6 +312,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
   const mountGoogleButton = useCallback(() => {
     const container = googleButtonRef.current;
+    const wrapper = googleWrapperRef.current;
     if (!container || view !== 'login' || unsupportedGoogleOrigin || !googleWebClientId) {
       return;
     }
@@ -319,7 +322,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     }
 
     container.replaceChildren();
-    const width = Math.max(220, Math.min(362, Math.floor(container.clientWidth || 362)));
+    const measuredWidth = wrapper?.clientWidth || container.clientWidth || 362;
+    const width = Math.max(200, Math.min(400, Math.floor(measuredWidth)));
 
     gsi.initialize({
       client_id: googleWebClientId,
@@ -334,9 +338,24 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       size: 'large',
       text: 'continue_with',
       shape: 'rectangular',
+      logo_alignment: 'left',
       width,
       locale: lang,
     });
+
+    // Prevent Chromium from painting an opaque white canvas behind the Google
+    // iframe when the outer page uses color-scheme: dark.
+    const applyIframeColorScheme = () => {
+      const iframe = container.querySelector('iframe');
+      if (iframe) {
+        iframe.style.colorScheme = 'light';
+        iframe.style.background = 'transparent';
+        iframe.style.display = 'block';
+        iframe.style.margin = '0 auto';
+      }
+    };
+    applyIframeColorScheme();
+    window.requestAnimationFrame(applyIframeColorScheme);
   }, [googleWebClientId, handleGoogleCredential, lang, theme, unsupportedGoogleOrigin, view]);
 
   // Load Google Identity Services script only when needed on a supported origin
@@ -372,6 +391,21 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       return;
     }
     mountGoogleButton();
+
+    const wrapper = googleWrapperRef.current;
+    if (!wrapper || typeof ResizeObserver === 'undefined') {
+      return;
+    }
+    let lastWidth = Math.floor(wrapper.clientWidth);
+    const observer = new ResizeObserver((entries) => {
+      const nextWidth = Math.floor(entries[0]?.contentRect.width || 0);
+      if (nextWidth > 0 && Math.abs(nextWidth - lastWidth) >= 8) {
+        lastWidth = nextWidth;
+        mountGoogleButton();
+      }
+    });
+    observer.observe(wrapper);
+    return () => observer.disconnect();
   }, [googleScriptReady, googleWebClientId, lang, mountGoogleButton, provider, theme, unsupportedGoogleOrigin, view]);
 
   // Ensure any transient signup password is cleared when leaving AuthScreen
@@ -1025,12 +1059,19 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 ) : (
                   <div className="space-y-2">
                     <div
-                      ref={googleButtonRef}
-                      aria-busy={googleLoading}
-                      className={`flex justify-center min-h-[42px] ${
+                      ref={googleWrapperRef}
+                      className={`w-full flex items-center justify-center rounded-md overflow-hidden min-h-[40px] bg-transparent ${
                         googleLoading || submitting ? 'opacity-60 pointer-events-none' : ''
                       }`}
-                    />
+                      style={{ colorScheme: 'light' }}
+                    >
+                      <div
+                        ref={googleButtonRef}
+                        aria-busy={googleLoading}
+                        className="w-full flex items-center justify-center [&_iframe]:block [&_iframe]:!bg-transparent"
+                        style={{ colorScheme: 'light' }}
+                      />
+                    </div>
                     {googleLoading && (
                       <p className="flex items-center justify-center gap-1.5 text-xs text-[var(--text-secondary)]">
                         <Loader2 className="w-3.5 h-3.5 animate-spin" />

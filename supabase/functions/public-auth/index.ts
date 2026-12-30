@@ -25,7 +25,7 @@
 //   - TURNSTILE_ALLOWED_HOSTNAMES (comma-separated list, e.g. "localhost,auth.yourdomain.com")
 //   - APP_NAME                    (default: "Logbook")
 //   - OTP_TTL_MINUTES             (default: "10", clamped 5..60)
-//   - ALLOWED_ORIGINS             (comma-separated browser CORS origins; omitted by default)
+//   - ALLOWED_ORIGINS             (comma-separated browser CORS origins; REQUIRED for web clients, e.g. "https://log.example.com,http://localhost:3000")
 //
 // NOTE: The Android client never communicates with the email provider directly.
 // Resend is used here as a clean, zero-dependency HTTP template; replace
@@ -59,22 +59,34 @@ interface TurnstileResponse {
   "error-codes"?: string[];
 }
 
+function normalizeOrigin(value: string): string {
+  return value.trim().replace(/\/+$/, "").toLowerCase();
+}
+
 function getCorsHeaders(req: Request): Record<string, string> {
   const allowlistRaw = Deno.env.get("ALLOWED_ORIGINS") ?? "";
   const allowed = allowlistRaw
     .split(",")
-    .map((o) => o.trim())
+    .map((o) => normalizeOrigin(o))
     .filter(Boolean);
-  const origin = req.headers.get("origin")?.trim() ?? "";
+  const rawOrigin = req.headers.get("origin")?.trim() ?? "";
+  const normalizedOrigin = normalizeOrigin(rawOrigin);
 
   const base: Record<string, string> = {
     "Access-Control-Allow-Methods": "POST, OPTIONS",
     "Access-Control-Allow-Headers": "apikey, content-type, authorization, x-client-info",
+    "Access-Control-Max-Age": "600",
     "Vary": "Origin",
   };
 
-  if (origin && allowed.includes(origin)) {
-    base["Access-Control-Allow-Origin"] = origin;
+  if (normalizedOrigin && allowed.includes(normalizedOrigin)) {
+    base["Access-Control-Allow-Origin"] = rawOrigin;
+  } else if (rawOrigin) {
+    console.warn(
+      allowed.length === 0
+        ? `public-auth CORS blocked origin "${rawOrigin}": ALLOWED_ORIGINS is not set.`
+        : `public-auth CORS blocked origin "${rawOrigin}": not in ALLOWED_ORIGINS.`,
+    );
   }
   return base;
 }

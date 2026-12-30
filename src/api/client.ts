@@ -839,8 +839,9 @@ async function callPublicAuthEdgeFunction(
       body: JSON.stringify(payload),
     });
   } catch {
+    const providerName = getProviderDisplayName(provider);
     throw new ApiError(
-      'Unable to reach the authentication service. Please check your connection and try again.',
+      `Unable to reach ${providerName} authentication service. Check your connection or ensure this site origin is allowed in ALLOWED_ORIGINS on ${providerName}'s public-auth function.`,
       502,
       'NETWORK_ERROR'
     );
