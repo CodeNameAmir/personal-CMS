@@ -525,8 +525,12 @@ function mapRpcError(
     rawMsg.includes('does not exist') ||
     (code === '23503' && (rawMsg.includes('_user_id_fkey') || rawMsg.includes('violates foreign key constraint')))
   ) {
+    const detail =
+      msg && msg !== `${providerName} request failed`
+        ? ` (${code ? `${code}: ` : ''}${msg})`
+        : '';
     throw new ApiError(
-      `${providerName} database schema is not initialized yet. Run supabase/schema.sql in your ${providerName} SQL Editor.`,
+      `${providerName} database schema is not initialized yet. Run supabase/schema.sql in your ${providerName} SQL Editor.${detail}`,
       400,
       'SCHEMA_MISSING'
     );
