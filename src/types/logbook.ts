@@ -105,7 +105,9 @@ export interface CloudProfileConfig {
 export interface UserSession {
   id: string;
   username: string;
+  email?: string | null;
   must_change_password: boolean;
+  has_password?: boolean;
   provider?: CloudProviderId;
 }
 

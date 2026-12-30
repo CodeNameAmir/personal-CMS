@@ -12,6 +12,8 @@
 // Supported actions:
 //   1. { "action": "signup", "username", "email", "password", "turnstile_token" }
 //   2. { "action": "resend_otp", "email", "turnstile_token" }
+//   3. { "action": "google_login", "id_token" }
+//   4. { "action": "request_password_reset", "email", "turnstile_token" }
 //
 // Required Edge Function secrets (set via `supabase secrets set` — NEVER put
 // any of these in the Android app or `.env`):
@@ -37,7 +39,7 @@ const GOOGLE_TOKENINFO_URL = "https://oauth2.googleapis.com/tokeninfo";
 const RESEND_API_URL = "https://api.resend.com/emails";
 const MAX_REQUEST_BYTES = 16_384;
 
-type PublicAuthAction = "signup" | "resend_otp" | "google_login";
+type PublicAuthAction = "signup" | "resend_otp" | "google_login" | "request_password_reset";
 
 interface RpcResult {
   ok?: boolean;
@@ -277,6 +279,64 @@ async function sendVerificationEmail(params: {
   return true;
 }
 
+async function sendPasswordResetEmail(params: {
+  resendApiKey: string;
+  fromEmail: string;
+  toEmail: string;
+  username: string;
+  otpCode: string;
+  appName: string;
+  ttlMinutes: number;
+}): Promise<boolean> {
+  const safeApp = escapeHtml(params.appName);
+  const safeUser = escapeHtml(params.username);
+  const safeCode = escapeHtml(params.otpCode);
+
+  const html = `
+    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 480px; margin: 0 auto; padding: 24px; color: #111827;">
+      <h2 style="margin: 0 0 12px; font-size: 20px;">Reset your ${safeApp} password</h2>
+      <p style="margin: 0 0 16px; line-height: 1.5;">Hello ${safeUser},</p>
+      <p style="margin: 0 0 16px; line-height: 1.5;">Enter this 6-digit code in the app to choose a new password:</p>
+      <div style="font-size: 32px; font-weight: 700; letter-spacing: 6px; padding: 16px; background: #f3f4f6; border-radius: 8px; text-align: center; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;">
+        ${safeCode}
+      </div>
+      <p style="margin: 16px 0 0; font-size: 13px; color: #6b7280; line-height: 1.5;">
+        This code expires in ${params.ttlMinutes} minutes. If you did not request a password reset, you can safely ignore this email.
+      </p>
+    </div>
+  `.trim();
+
+  const text = [
+    `Hello ${params.username},`,
+    "",
+    `Your ${params.appName} password reset code is: ${params.otpCode}`,
+    "",
+    `This code expires in ${params.ttlMinutes} minutes.`,
+    "If you did not request a password reset, you can safely ignore this email.",
+  ].join("\n");
+
+  const res = await fetch(RESEND_API_URL, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Authorization": `Bearer ${params.resendApiKey}`,
+    },
+    body: JSON.stringify({
+      from: params.fromEmail,
+      to: [params.toEmail],
+      subject: `${params.appName} password reset code: ${params.otpCode}`,
+      html,
+      text,
+    }),
+  });
+
+  if (!res.ok) {
+    console.error(`Email provider returned HTTP ${res.status}`);
+    return false;
+  }
+  return true;
+}
+
 function isInternalHttpHost(hostname: string): boolean {
   const host = hostname.toLowerCase();
   if (host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]") {
@@ -445,7 +505,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
   const email = typeof body.email === "string" ? body.email.trim().toLowerCase() : "";
   const turnstileToken = typeof body.turnstile_token === "string" ? body.turnstile_token.trim() : "";
 
-  if (action !== "signup" && action !== "resend_otp") {
+  if (action !== "signup" && action !== "resend_otp" && action !== "request_password_reset") {
     return jsonResponse(400, { ok: false, code: "INVALID_ACTION", message: "Unsupported action." }, req);
   }
 
@@ -622,6 +682,74 @@ Deno.serve(async (req: Request): Promise<Response> => {
           email: rpcRes.email ?? email,
           username: rpcRes.username ?? username,
           message: rpcRes.message ?? `Verification code sent to ${email}.`,
+        },
+        req,
+      );
+    }
+
+    if (action === "request_password_reset") {
+      const otpCode = generateOtpCode();
+      const codeHash = await sha256Hex(otpCode);
+      const rpcRes = await callServiceRpc(
+        supabaseUrl,
+        serviceRoleKey,
+        "lb_service_request_password_reset",
+        {
+          p_email: email,
+          p_code_hash: codeHash,
+          p_ttl_minutes: otpTtlMinutes,
+        },
+      );
+
+      if (!rpcRes) {
+        throw new Error("Empty response from lb_service_request_password_reset");
+      }
+
+      if (rpcRes.code === "INVALID_EMAIL" || rpcRes.code === "INVALID_OTP_HASH") {
+        return jsonResponse(400, { ok: false, code: rpcRes.code, message: rpcRes.message ?? "Please enter a valid email address." }, req);
+      }
+
+      if (rpcRes.code === "OTP_COOLDOWN") {
+        return jsonResponse(
+          429,
+          {
+            ok: false,
+            code: "OTP_COOLDOWN",
+            message: rpcRes.message ?? "Please wait before requesting another reset code.",
+          },
+          req,
+        );
+      }
+
+      if (rpcRes.should_send) {
+        const sent = await sendPasswordResetEmail({
+          resendApiKey,
+          fromEmail,
+          toEmail: rpcRes.email ?? email,
+          username: rpcRes.username ?? "user",
+          otpCode,
+          appName,
+          ttlMinutes: otpTtlMinutes,
+        });
+        if (!sent) {
+          await callServiceRpc(supabaseUrl, serviceRoleKey, "lb_service_clear_reset_cooldown", { p_email: email });
+          return jsonResponse(
+            502,
+            {
+              ok: false,
+              code: "EMAIL_DELIVERY_FAILED",
+              message: "We could not send the password reset email. Please try again shortly.",
+            },
+            req,
+          );
+        }
+      }
+
+      return jsonResponse(
+        200,
+        {
+          ok: true,
+          message: "If an account exists for that email, a password reset code has been sent.",
         },
         req,
       );

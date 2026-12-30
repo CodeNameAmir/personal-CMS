@@ -55,6 +55,7 @@ ALTER TABLE public.users ADD COLUMN IF NOT EXISTS email_verified boolean NOT NUL
 ALTER TABLE public.users ADD COLUMN IF NOT EXISTS email_verified_at timestamp with time zone;
 ALTER TABLE public.users ADD COLUMN IF NOT EXISTS must_change_password boolean NOT NULL DEFAULT false;
 ALTER TABLE public.users ADD COLUMN IF NOT EXISTS google_sub text;
+ALTER TABLE public.users ADD COLUMN IF NOT EXISTS has_password boolean NOT NULL DEFAULT true;
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_lower
   ON public.users (lower(username));
@@ -111,6 +112,20 @@ $$;
 
 CREATE INDEX IF NOT EXISTS idx_lb_email_otps_email_lower
   ON public.lb_email_otps (lower(email));
+
+CREATE TABLE IF NOT EXISTS public.lb_password_resets (
+  user_id uuid PRIMARY KEY REFERENCES public.users(id) ON DELETE CASCADE,
+  email text NOT NULL,
+  code_hash text NOT NULL,
+  attempts integer NOT NULL DEFAULT 0,
+  max_attempts integer NOT NULL DEFAULT 5,
+  expires_at timestamp with time zone NOT NULL,
+  last_sent_at timestamp with time zone NOT NULL DEFAULT now(),
+  created_at timestamp with time zone NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_lb_password_resets_email_lower
+  ON public.lb_password_resets (lower(email));
 
 CREATE TABLE IF NOT EXISTS public.categories (
   id uuid PRIMARY KEY DEFAULT extensions.gen_random_uuid(),
@@ -224,6 +239,7 @@ REVOKE ALL ON TABLE
   public.users,
   public.lb_sessions,
   public.lb_email_otps,
+  public.lb_password_resets,
   public.categories,
   public.tags,
   public.logs,
@@ -235,6 +251,7 @@ FROM PUBLIC, anon, authenticated;
 ALTER TABLE public.users ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.lb_sessions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.lb_email_otps ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.lb_password_resets ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.categories ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.tags ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.logs ENABLE ROW LEVEL SECURITY;
@@ -926,7 +943,7 @@ BEGIN
     RETURNING * INTO v_user;
   ELSE
     v_base_username := regexp_replace(
-      lower(COALESCE(NULLIF(trim(p_display_name), ''), split_part(v_email, '@', 1))),
+      lower(COALESCE(NULLIF(trim(split_part(v_email, '@', 1)), ''), NULLIF(trim(p_display_name), ''))),
       '[^a-z0-9_.-]+',
       '_',
       'g'
@@ -941,7 +958,16 @@ BEGIN
       v_candidate := left(v_base_username, 40) || '_' || v_suffix::text;
     END LOOP;
 
-    INSERT INTO public.users (username, email, password_hash, email_verified, email_verified_at, must_change_password, google_sub)
+    INSERT INTO public.users (
+      username,
+      email,
+      password_hash,
+      email_verified,
+      email_verified_at,
+      must_change_password,
+      google_sub,
+      has_password
+    )
     VALUES (
       v_candidate,
       v_email,
@@ -949,7 +975,8 @@ BEGIN
       true,
       now(),
       false,
-      v_sub
+      v_sub,
+      false
     )
     RETURNING * INTO v_user;
   END IF;
@@ -962,7 +989,9 @@ BEGIN
     'user', jsonb_build_object(
       'id', v_user.id,
       'username', v_user.username,
-      'must_change_password', v_user.must_change_password
+      'email', v_user.email,
+      'must_change_password', v_user.must_change_password,
+      'has_password', v_user.has_password
     )
   );
 END;
@@ -970,6 +999,96 @@ $$;
 
 REVOKE ALL ON FUNCTION public.lb_service_google_login(text, text, text) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.lb_service_google_login(text, text, text) TO service_role;
+
+-- Service-role password reset OTP issuance (called exclusively by `public-auth`)
+DROP FUNCTION IF EXISTS public.lb_service_request_password_reset(text, text, integer);
+CREATE OR REPLACE FUNCTION public.lb_service_request_password_reset(
+  p_email text,
+  p_code_hash text,
+  p_ttl_minutes integer DEFAULT 10
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions
+AS $$
+DECLARE
+  v_email text := lower(trim(COALESCE(p_email, '')));
+  v_hash text := lower(trim(COALESCE(p_code_hash, '')));
+  v_ttl integer := GREATEST(5, LEAST(COALESCE(p_ttl_minutes, 10), 60));
+  v_user public.users%ROWTYPE;
+  v_existing public.lb_password_resets%ROWTYPE;
+  v_expires timestamp with time zone;
+BEGIN
+  IF v_email !~ '^[^@\s]+@[^@\s]+\.[^@\s]+$' THEN
+    RETURN jsonb_build_object('ok', false, 'code', 'INVALID_EMAIL', 'message', 'Please enter a valid email address.');
+  END IF;
+  IF v_hash !~ '^[0-9a-f]{64}$' THEN
+    RETURN jsonb_build_object('ok', false, 'code', 'INVALID_OTP_HASH', 'message', 'Invalid reset code hash.');
+  END IF;
+
+  SELECT * INTO v_user
+  FROM public.users u
+  WHERE u.email IS NOT NULL AND lower(u.email) = v_email
+  LIMIT 1;
+
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object('ok', true, 'should_send', false);
+  END IF;
+
+  SELECT * INTO v_existing
+  FROM public.lb_password_resets r
+  WHERE r.user_id = v_user.id
+  FOR UPDATE;
+
+  IF FOUND AND v_existing.last_sent_at > (now() - interval '60 seconds') THEN
+    RETURN jsonb_build_object(
+      'ok', false,
+      'code', 'OTP_COOLDOWN',
+      'should_send', false,
+      'message', 'Please wait 60 seconds before requesting another reset code.'
+    );
+  END IF;
+
+  v_expires := now() + make_interval(mins => v_ttl);
+
+  INSERT INTO public.lb_password_resets (user_id, email, code_hash, attempts, max_attempts, expires_at, last_sent_at)
+  VALUES (v_user.id, v_email, v_hash, 0, 5, v_expires, now())
+  ON CONFLICT (user_id) DO UPDATE
+  SET email = EXCLUDED.email,
+      code_hash = EXCLUDED.code_hash,
+      attempts = 0,
+      max_attempts = 5,
+      expires_at = EXCLUDED.expires_at,
+      last_sent_at = now();
+
+  RETURN jsonb_build_object(
+    'ok', true,
+    'should_send', true,
+    'email', v_email,
+    'username', v_user.username,
+    'expires_at', v_expires
+  );
+END;
+$$;
+
+DROP FUNCTION IF EXISTS public.lb_service_clear_reset_cooldown(text);
+CREATE OR REPLACE FUNCTION public.lb_service_clear_reset_cooldown(p_email text)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions
+AS $$
+BEGIN
+  DELETE FROM public.lb_password_resets
+  WHERE lower(email) = lower(trim(COALESCE(p_email, '')));
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.lb_service_request_password_reset(text, text, integer) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.lb_service_clear_reset_cooldown(text) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.lb_service_request_password_reset(text, text, integer) TO service_role;
+GRANT EXECUTE ON FUNCTION public.lb_service_clear_reset_cooldown(text) TO service_role;
 
 -- -----------------------------------------------------------------------------
 -- 6. Public Auth & Session RPCs (callable by `anon` / `authenticated`)
@@ -1025,7 +1144,9 @@ BEGIN
     'user', jsonb_build_object(
       'id', v_user.id,
       'username', v_user.username,
-      'must_change_password', v_user.must_change_password
+      'email', v_user.email,
+      'must_change_password', v_user.must_change_password,
+      'has_password', v_user.has_password
     )
   );
 END;
@@ -1160,7 +1281,9 @@ BEGIN
   RETURN jsonb_build_object(
     'id', v_user.id,
     'username', v_user.username,
-    'must_change_password', v_user.must_change_password
+    'email', v_user.email,
+    'must_change_password', v_user.must_change_password,
+    'has_password', v_user.has_password
   );
 END;
 $$;
@@ -1208,7 +1331,8 @@ BEGIN
 
   UPDATE public.users
   SET password_hash = extensions.crypt(p_new_password, extensions.gen_salt('bf', 10)),
-      must_change_password = false
+      must_change_password = false,
+      has_password = true
   WHERE id = v_user.id;
 
   DELETE FROM public.lb_sessions WHERE user_id = v_user.id;
@@ -1220,8 +1344,272 @@ BEGIN
     'user', jsonb_build_object(
       'id', v_user.id,
       'username', v_user.username,
-      'must_change_password', false
+      'email', v_user.email,
+      'must_change_password', false,
+      'has_password', true
     )
+  );
+END;
+$$;
+
+-- Set an initial password for Google-only accounts (has_password = false)
+DROP FUNCTION IF EXISTS public.lb_set_password(text, text);
+CREATE OR REPLACE FUNCTION public.lb_set_password(
+  p_token text,
+  p_new_password text
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions
+AS $$
+DECLARE
+  v_user public.users%ROWTYPE;
+  v_new_token text;
+BEGIN
+  v_user := public._lb_require_session(p_token, false);
+
+  IF v_user.has_password THEN
+    RETURN jsonb_build_object(
+      'ok', false,
+      'code', 'PASSWORD_ALREADY_SET',
+      'message', 'A password is already set for this account. Use change password instead.'
+    );
+  END IF;
+
+  IF p_new_password IS NULL OR length(p_new_password) < 6 OR length(p_new_password) > 128 THEN
+    RETURN jsonb_build_object(
+      'ok', false,
+      'code', 'INVALID_PASSWORD',
+      'message', 'Password must be between 6 and 128 characters.'
+    );
+  END IF;
+
+  UPDATE public.users
+  SET password_hash = extensions.crypt(p_new_password, extensions.gen_salt('bf', 10)),
+      must_change_password = false,
+      has_password = true
+  WHERE id = v_user.id;
+
+  DELETE FROM public.lb_sessions WHERE user_id = v_user.id;
+  v_new_token := public._lb_create_session(v_user.id);
+
+  RETURN jsonb_build_object(
+    'ok', true,
+    'token', v_new_token,
+    'user', jsonb_build_object(
+      'id', v_user.id,
+      'username', v_user.username,
+      'email', v_user.email,
+      'must_change_password', false,
+      'has_password', true
+    )
+  );
+END;
+$$;
+
+-- Change own username with format validation and uniqueness check
+DROP FUNCTION IF EXISTS public.lb_change_username(text, text);
+CREATE OR REPLACE FUNCTION public.lb_change_username(
+  p_token text,
+  p_new_username text
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions
+AS $$
+DECLARE
+  v_user public.users%ROWTYPE;
+  v_clean text := lower(trim(COALESCE(p_new_username, '')));
+BEGIN
+  v_user := public._lb_require_session(p_token, false);
+
+  PERFORM public._lb_check_rate_limit('change_user:' || v_user.id::text, 10, interval '10 minutes');
+
+  IF v_clean !~ '^[a-z0-9][a-z0-9._-]{1,63}$' THEN
+    RETURN jsonb_build_object(
+      'ok', false,
+      'code', 'INVALID_USERNAME',
+      'message', 'Username must be 2-64 characters using lowercase letters, numbers, dots, underscores, or hyphens.'
+    );
+  END IF;
+
+  IF v_clean = 'admin' AND lower(v_user.username) <> 'admin' THEN
+    RETURN jsonb_build_object(
+      'ok', false,
+      'code', 'USERNAME_TAKEN',
+      'message', 'This username is not available.'
+    );
+  END IF;
+
+  IF lower(v_user.username) = v_clean THEN
+    RETURN jsonb_build_object(
+      'ok', true,
+      'user', jsonb_build_object(
+        'id', v_user.id,
+        'username', v_user.username,
+        'email', v_user.email,
+        'must_change_password', v_user.must_change_password,
+        'has_password', v_user.has_password
+      )
+    );
+  END IF;
+
+  IF EXISTS (
+    SELECT 1 FROM public.users u
+    WHERE lower(u.username) = v_clean AND u.id <> v_user.id
+  ) THEN
+    RETURN jsonb_build_object(
+      'ok', false,
+      'code', 'USERNAME_TAKEN',
+      'message', 'This username is already taken.'
+    );
+  END IF;
+
+  UPDATE public.users
+  SET username = v_clean
+  WHERE id = v_user.id
+  RETURNING * INTO v_user;
+
+  RETURN jsonb_build_object(
+    'ok', true,
+    'user', jsonb_build_object(
+      'id', v_user.id,
+      'username', v_user.username,
+      'email', v_user.email,
+      'must_change_password', v_user.must_change_password,
+      'has_password', v_user.has_password
+    )
+  );
+EXCEPTION
+  WHEN unique_violation THEN
+    RETURN jsonb_build_object(
+      'ok', false,
+      'code', 'USERNAME_TAKEN',
+      'message', 'This username is already taken.'
+    );
+END;
+$$;
+
+-- Reset password using 6-digit email OTP from `public.lb_password_resets`
+DROP FUNCTION IF EXISTS public.lb_reset_password(text, text, text);
+CREATE OR REPLACE FUNCTION public.lb_reset_password(
+  p_email text,
+  p_code text,
+  p_new_password text
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = pg_catalog, public, extensions
+AS $$
+DECLARE
+  v_email text := lower(trim(COALESCE(p_email, '')));
+  v_code text := trim(COALESCE(p_code, ''));
+  v_code_hash text;
+  v_ip text := public._lb_client_ip();
+  v_user public.users%ROWTYPE;
+  v_reset public.lb_password_resets%ROWTYPE;
+BEGIN
+  IF v_ip IS NOT NULL THEN
+    PERFORM public._lb_check_rate_limit('reset_pw:ip:' || v_ip, 20, interval '10 minutes');
+  END IF;
+  IF length(v_email) > 0 THEN
+    PERFORM public._lb_check_rate_limit('reset_pw:email:' || v_email, 15, interval '10 minutes');
+  END IF;
+
+  IF p_new_password IS NULL OR length(p_new_password) < 6 OR length(p_new_password) > 128 THEN
+    RETURN jsonb_build_object(
+      'ok', false,
+      'code', 'INVALID_PASSWORD',
+      'message', 'Password must be between 6 and 128 characters.'
+    );
+  END IF;
+
+  IF v_email !~ '^[^@\s]+@[^@\s]+\.[^@\s]+$' OR v_code !~ '^[0-9]{6}$' THEN
+    RETURN jsonb_build_object(
+      'ok', false,
+      'code', 'INVALID_OTP',
+      'message', 'Invalid reset code. Please check the 6-digit code and try again.'
+    );
+  END IF;
+
+  SELECT * INTO v_user
+  FROM public.users u
+  WHERE u.email IS NOT NULL AND lower(u.email) = v_email
+  LIMIT 1;
+
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object(
+      'ok', false,
+      'code', 'INVALID_OTP',
+      'message', 'Invalid reset code. Please check the 6-digit code and try again.'
+    );
+  END IF;
+
+  SELECT * INTO v_reset
+  FROM public.lb_password_resets r
+  WHERE r.user_id = v_user.id
+  FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object(
+      'ok', false,
+      'code', 'OTP_EXPIRED',
+      'message', 'Reset code has expired. Please request a new one.'
+    );
+  END IF;
+
+  IF v_reset.attempts >= v_reset.max_attempts THEN
+    RETURN jsonb_build_object(
+      'ok', false,
+      'code', 'OTP_LOCKED',
+      'message', 'Too many failed reset attempts. Please request a new code.'
+    );
+  END IF;
+
+  IF v_reset.expires_at <= now() THEN
+    RETURN jsonb_build_object(
+      'ok', false,
+      'code', 'OTP_EXPIRED',
+      'message', 'Reset code has expired. Please request a new one.'
+    );
+  END IF;
+
+  v_code_hash := public._lb_sha256_hex(v_code);
+  IF NOT public._lb_constant_time_eq(v_code_hash, lower(v_reset.code_hash)) THEN
+    UPDATE public.lb_password_resets SET attempts = attempts + 1 WHERE user_id = v_user.id;
+    IF v_reset.attempts + 1 >= v_reset.max_attempts THEN
+      RETURN jsonb_build_object(
+        'ok', false,
+        'code', 'OTP_LOCKED',
+        'message', 'Too many failed reset attempts. Please request a new code.'
+      );
+    END IF;
+    RETURN jsonb_build_object(
+      'ok', false,
+      'code', 'INVALID_OTP',
+      'message', 'Invalid reset code. Please check the 6-digit code and try again.'
+    );
+  END IF;
+
+  UPDATE public.users
+  SET password_hash = extensions.crypt(p_new_password, extensions.gen_salt('bf', 10)),
+      has_password = true,
+      must_change_password = false,
+      email_verified = true,
+      email_verified_at = COALESCE(email_verified_at, now())
+  WHERE id = v_user.id;
+
+  DELETE FROM public.lb_password_resets WHERE user_id = v_user.id;
+  DELETE FROM public.lb_sessions WHERE user_id = v_user.id;
+  DELETE FROM public.lb_rate_limits WHERE bucket_key = 'reset_pw:email:' || v_email;
+
+  RETURN jsonb_build_object(
+    'ok', true,
+    'code', 'PASSWORD_RESET',
+    'message', 'Password reset successfully. You can now sign in.'
   );
 END;
 $$;
@@ -2178,9 +2566,12 @@ GRANT USAGE ON SCHEMA public TO anon, authenticated;
 REVOKE ALL ON FUNCTION
   public.lb_login(text, text),
   public.lb_verify_email(text, text),
+  public.lb_reset_password(text, text, text),
   public.lb_me(text),
   public.lb_logout(text),
   public.lb_change_password(text, text, text),
+  public.lb_set_password(text, text),
+  public.lb_change_username(text, text),
   public.lb_delete_account(text, text),
   public.lb_get_workspace(text, integer, integer),
   public.lb_create_category(text, text, text),
@@ -2205,9 +2596,12 @@ FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION
   public.lb_login(text, text),
   public.lb_verify_email(text, text),
+  public.lb_reset_password(text, text, text),
   public.lb_me(text),
   public.lb_logout(text),
   public.lb_change_password(text, text, text),
+  public.lb_set_password(text, text),
+  public.lb_change_username(text, text),
   public.lb_delete_account(text, text),
   public.lb_get_workspace(text, integer, integer),
   public.lb_create_category(text, text, text),

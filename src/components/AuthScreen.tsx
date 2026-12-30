@@ -26,7 +26,9 @@ import {
   login,
   loginWithGoogle,
   publicSignup,
+  requestPasswordReset,
   resendVerificationOtp,
+  resetPassword,
   setPendingSignupCredentials,
   stripVerboseSupabaseMetadata,
   verifyEmailOtp,
@@ -43,7 +45,7 @@ import { MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH } from '../utils/logFormatters
 import { BrandLogo } from './BrandLogo';
 import { TurnstileWidget, type TurnstileWidgetHandle } from './TurnstileWidget';
 
-type AuthView = 'login' | 'signup' | 'verify';
+type AuthView = 'login' | 'signup' | 'verify' | 'forgot';
 type NoticeKind = 'info' | 'success' | 'warning' | 'error';
 
 interface NoticeState {
@@ -143,12 +145,14 @@ function loadGoogleGsiScript(): Promise<void> {
 function pathToAuthView(pathname?: string): AuthView {
   if (pathname === '/signup') return 'signup';
   if (pathname === '/verify-email') return 'verify';
+  if (pathname === '/forgot-password') return 'forgot';
   return 'login';
 }
 
 function authViewToPath(view: AuthView): string {
   if (view === 'signup') return '/signup';
   if (view === 'verify') return '/verify-email';
+  if (view === 'forgot') return '/forgot-password';
   return '/login';
 }
 
@@ -255,6 +259,19 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
   const [resendNotice, setResendNotice] = useState<NoticeState | null>(null);
   const resendTurnstileRef = useRef<TurnstileWidgetHandle>(null);
   const verifyCodeInputRef = useRef<HTMLInputElement>(null);
+
+  // Forgot password fields
+  const [forgotEmail, setForgotEmail] = useState('');
+  const [forgotCode, setForgotCode] = useState('');
+  const [forgotNewPassword, setForgotNewPassword] = useState('');
+  const [forgotConfirmPassword, setForgotConfirmPassword] = useState('');
+  const [showForgotPassword, setShowForgotPassword] = useState(false);
+  const [forgotStep, setForgotStep] = useState<'request' | 'reset'>('request');
+  const [forgotTurnstileToken, setForgotTurnstileToken] = useState<string | null>(null);
+  const [forgotTurnstileError, setForgotTurnstileError] = useState<string | null>(null);
+  const [forgotCooldown, setForgotCooldown] = useState(0);
+  const [forgotSending, setForgotSending] = useState(false);
+  const forgotTurnstileRef = useRef<TurnstileWidgetHandle>(null);
 
   // Shared UI status
   const [submitting, setSubmitting] = useState(false);
@@ -444,6 +461,15 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     return () => window.clearInterval(timer);
   }, [resendCooldown]);
 
+  // 60-second client-side forgot-password cooldown ticker
+  useEffect(() => {
+    if (forgotCooldown <= 0) return;
+    const timer = window.setInterval(() => {
+      setForgotCooldown((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [forgotCooldown]);
+
   const switchView = useCallback(
     (
       nextView: AuthView,
@@ -470,6 +496,12 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       setSignupTurnstileError(null);
       setResendTurnstileToken(null);
       setResendTurnstileError(null);
+      setForgotCode('');
+      setForgotNewPassword('');
+      setForgotConfirmPassword('');
+      setShowForgotPassword(false);
+      setForgotTurnstileToken(null);
+      setForgotTurnstileError(null);
 
       if (nextView === 'verify') {
         setVerifyCode('');
@@ -477,6 +509,13 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         setOtpExpired(false);
         if (options.prefillEmail !== undefined) {
           setVerifyEmail(options.prefillEmail);
+        }
+      }
+
+      if (nextView === 'forgot') {
+        setForgotStep('request');
+        if (options.prefillEmail !== undefined) {
+          setForgotEmail(options.prefillEmail);
         }
       }
 
@@ -511,8 +550,17 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       setSignupTurnstileError(null);
       setResendTurnstileToken(null);
       setResendTurnstileError(null);
+      setForgotCode('');
+      setForgotNewPassword('');
+      setForgotConfirmPassword('');
+      setShowForgotPassword(false);
+      setForgotStep('request');
+      setForgotCooldown(0);
+      setForgotTurnstileToken(null);
+      setForgotTurnstileError(null);
       signupTurnstileRef.current?.reset();
       resendTurnstileRef.current?.reset();
+      forgotTurnstileRef.current?.reset();
       onChangeProvider(nextProvider);
     },
     [onChangeProvider, onClearSessionExpiredMessage, provider]
@@ -526,6 +574,99 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       window.setTimeout(() => setCopiedSql(false), 2000);
     } catch {
       // ignore clipboard errors
+    }
+  };
+
+  const handleRequestResetCode = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    setNotice(null);
+    const normalizedEmail = forgotEmail.trim().toLowerCase();
+    if (!normalizedEmail || !normalizedEmail.includes('@')) {
+      setNotice({ kind: 'error', message: 'Please enter a valid email address.' });
+      return;
+    }
+    if (!forgotTurnstileToken) {
+      setNotice({ kind: 'error', message: 'Please complete the security verification challenge.' });
+      return;
+    }
+    const activeConfig = config || (await fetchConfig().catch(() => null));
+    if (!activeConfig || !isProviderConfigured(activeConfig, provider)) {
+      setNotice({ kind: 'error', message: getMissingConfigMessage(provider) });
+      return;
+    }
+    setForgotSending(true);
+    try {
+      const res = await requestPasswordReset({
+        email: normalizedEmail,
+        turnstileToken: forgotTurnstileToken,
+      });
+      setForgotStep('reset');
+      setForgotCooldown(RESEND_COOLDOWN_SECONDS);
+      setNotice({ kind: 'success', message: res.message });
+    } catch (err) {
+      setNotice({
+        kind: 'error',
+        message: err instanceof Error ? err.message : 'Unable to send password reset code.',
+      });
+    } finally {
+      setForgotSending(false);
+      setForgotTurnstileToken(null);
+      forgotTurnstileRef.current?.reset();
+    }
+  };
+
+  const handleResetPasswordSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setNotice(null);
+    const normalizedEmail = forgotEmail.trim().toLowerCase();
+    const cleanedCode = forgotCode.replace(/\D/g, '').slice(0, 6);
+    if (!normalizedEmail || !normalizedEmail.includes('@')) {
+      setNotice({ kind: 'error', message: 'Please enter a valid email address.' });
+      return;
+    }
+    if (cleanedCode.length !== 6) {
+      setNotice({ kind: 'error', message: 'Please enter the 6-digit reset code.' });
+      return;
+    }
+    if (forgotNewPassword.length < MIN_PASSWORD_LENGTH) {
+      setNotice({ kind: 'error', message: t('passwordMinLength') });
+      return;
+    }
+    if (forgotNewPassword.length > MAX_PASSWORD_LENGTH) {
+      setNotice({ kind: 'error', message: t('passwordMaxLength') });
+      return;
+    }
+    if (forgotNewPassword !== forgotConfirmPassword) {
+      setNotice({ kind: 'error', message: t('passwordMismatch') });
+      return;
+    }
+    const activeConfig = config || (await fetchConfig().catch(() => null));
+    if (!activeConfig || !isProviderConfigured(activeConfig, provider)) {
+      setNotice({ kind: 'error', message: getMissingConfigMessage(provider) });
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const res = await resetPassword({
+        email: normalizedEmail,
+        code: cleanedCode,
+        newPassword: forgotNewPassword,
+      });
+      if (!res.ok) {
+        setNotice({ kind: 'error', message: res.message });
+        return;
+      }
+      switchView('login', {
+        prefillEmail: normalizedEmail,
+        nextNotice: { kind: 'success', message: res.message || t('passwordResetSuccess') },
+      });
+    } catch (err) {
+      setNotice({
+        kind: 'error',
+        message: err instanceof Error ? err.message : 'Unable to reset password.',
+      });
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -957,12 +1098,27 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 </div>
 
                 <div>
-                  <label
-                    htmlFor="auth-password"
-                    className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5"
-                  >
-                    {t('password')}
-                  </label>
+                  <div className="flex items-center justify-between gap-2 mb-1.5">
+                    <label
+                      htmlFor="auth-password"
+                      className="block text-xs font-medium text-[var(--text-secondary)]"
+                    >
+                      {t('password')}
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        switchView('forgot', {
+                          prefillEmail: loginIdentifier.includes('@')
+                            ? loginIdentifier.trim().toLowerCase()
+                            : '',
+                        })
+                      }
+                      className="text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:underline transition-colors"
+                    >
+                      {t('forgotPassword')}
+                    </button>
+                  </div>
                   <div className="relative">
                     <input
                       id="auth-password"
@@ -1437,6 +1593,212 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                   className="text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:underline transition-colors"
                 >
                   Create an account
+                </button>
+              </div>
+            </>
+          )}
+
+          {view === 'forgot' && (
+            <>
+              <div className="mb-6">
+                <h1 className="text-xl font-semibold tracking-tight text-[var(--text-primary)]">
+                  {t('forgotPasswordTitle')}
+                </h1>
+                <p className="mt-1.5 text-sm text-[var(--text-secondary)]">
+                  {t('forgotPasswordSubtitle')}
+                </p>
+              </div>
+
+              {notice && (
+                <div
+                  role="alert"
+                  className={`mb-4 px-3.5 py-2.5 rounded-lg text-xs font-medium border flex items-start gap-2 ${noticeClasses(notice.kind)}`}
+                >
+                  {notice.kind === 'success' && (
+                    <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                  )}
+                  <span>{notice.message}</span>
+                </div>
+              )}
+
+              {forgotStep === 'request' ? (
+                <form onSubmit={handleRequestResetCode} className="space-y-4">
+                  <div>
+                    <label
+                      htmlFor="forgot-email"
+                      className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5"
+                    >
+                      {t('emailLabel')}
+                    </label>
+                    <input
+                      id="forgot-email"
+                      type="email"
+                      dir="ltr"
+                      autoComplete="email"
+                      maxLength={254}
+                      value={forgotEmail}
+                      onChange={(e) => setForgotEmail(e.target.value)}
+                      placeholder="you@example.com"
+                      className="w-full px-3.5 py-2.5 text-sm rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)]"
+                      required
+                    />
+                  </div>
+
+                  <TurnstileWidget
+                    ref={forgotTurnstileRef}
+                    sitekey={turnstileSiteKey}
+                    theme={turnstileTheme}
+                    onTokenChange={setForgotTurnstileToken}
+                    onStatusError={setForgotTurnstileError}
+                  />
+
+                  {forgotTurnstileError && (
+                    <p className="text-[11px] text-amber-300">{forgotTurnstileError}</p>
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={forgotSending || forgotCooldown > 0 || !forgotTurnstileToken}
+                    className="w-full py-2.5 px-4 rounded-lg text-sm font-medium text-white bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-50 transition-colors flex items-center justify-center gap-2"
+                  >
+                    <MailCheck className="w-4 h-4" />
+                    <span>
+                      {forgotSending
+                        ? t('sendingResetCode')
+                        : forgotCooldown > 0
+                          ? `${t('sendResetCode')} (${forgotCooldown}s)`
+                          : t('sendResetCode')}
+                    </span>
+                  </button>
+                </form>
+              ) : (
+                <form onSubmit={handleResetPasswordSubmit} className="space-y-4">
+                  <div>
+                    <label
+                      htmlFor="forgot-email-reset"
+                      className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5"
+                    >
+                      {t('emailLabel')}
+                    </label>
+                    <input
+                      id="forgot-email-reset"
+                      type="email"
+                      dir="ltr"
+                      autoComplete="email"
+                      maxLength={254}
+                      value={forgotEmail}
+                      onChange={(e) => setForgotEmail(e.target.value)}
+                      className="w-full px-3.5 py-2.5 text-sm rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)]"
+                      required
+                    />
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="forgot-code"
+                      className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5"
+                    >
+                      {t('resetCodeLabel')}
+                    </label>
+                    <input
+                      id="forgot-code"
+                      type="text"
+                      dir="ltr"
+                      inputMode="numeric"
+                      pattern="[0-9]*"
+                      autoComplete="one-time-code"
+                      maxLength={6}
+                      value={forgotCode}
+                      onChange={(e) => setForgotCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                      placeholder="000000"
+                      className="w-full px-3.5 py-2.5 text-center font-mono text-lg tracking-[0.35em] rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] placeholder:tracking-[0.35em] focus:outline-none focus:border-[var(--accent)]"
+                      required
+                    />
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="forgot-new-pw"
+                      className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5"
+                    >
+                      {t('newPassword')}
+                    </label>
+                    <div className="relative">
+                      <input
+                        id="forgot-new-pw"
+                        type={showForgotPassword ? 'text' : 'password'}
+                        dir="ltr"
+                        autoComplete="new-password"
+                        minLength={MIN_PASSWORD_LENGTH}
+                        maxLength={MAX_PASSWORD_LENGTH}
+                        value={forgotNewPassword}
+                        onChange={(e) => setForgotNewPassword(e.target.value)}
+                        placeholder={t('passwordPlaceholder')}
+                        className="w-full px-3.5 py-2.5 pe-10 text-sm rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)]"
+                        required
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowForgotPassword((v) => !v)}
+                        aria-label={showForgotPassword ? t('hidePassword') : t('showPassword')}
+                        className="absolute end-2.5 top-1/2 -translate-y-1/2 p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                      >
+                        {showForgotPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="forgot-conf-pw"
+                      className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5"
+                    >
+                      {t('confirmPassword')}
+                    </label>
+                    <input
+                      id="forgot-conf-pw"
+                      type={showForgotPassword ? 'text' : 'password'}
+                      dir="ltr"
+                      autoComplete="new-password"
+                      minLength={MIN_PASSWORD_LENGTH}
+                      maxLength={MAX_PASSWORD_LENGTH}
+                      value={forgotConfirmPassword}
+                      onChange={(e) => setForgotConfirmPassword(e.target.value)}
+                      placeholder={t('passwordPlaceholder')}
+                      className="w-full px-3.5 py-2.5 text-sm rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)]"
+                      required
+                    />
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={submitting || forgotCode.length !== 6}
+                    className="w-full py-2.5 px-4 rounded-lg text-sm font-medium text-white bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-50 transition-colors flex items-center justify-center gap-2"
+                  >
+                    <Lock className="w-4 h-4" />
+                    <span>{submitting ? t('resettingPassword') : t('resetPasswordBtn')}</span>
+                  </button>
+
+                  <div className="pt-3 border-t border-[var(--border-hairline)] text-center">
+                    <button
+                      type="button"
+                      onClick={() => setForgotStep('request')}
+                      className="text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:underline transition-colors"
+                    >
+                      {t('sendResetCode')}
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              <div className="mt-5 pt-4 border-t border-[var(--border-hairline)] flex items-center justify-between text-xs text-[var(--text-secondary)]">
+                <button
+                  type="button"
+                  onClick={() => switchView('login', { prefillEmail: forgotEmail.trim().toLowerCase() })}
+                  className="inline-flex items-center gap-1.5 hover:text-[var(--text-primary)] transition-colors"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  <span>{t('backToSignIn')}</span>
                 </button>
               </div>
             </>

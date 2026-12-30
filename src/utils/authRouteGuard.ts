@@ -31,7 +31,8 @@ export function resolveAuthRoute(params: {
       normalizedPath === '/' ||
       normalizedPath === '/login' ||
       normalizedPath === '/signup' ||
-      normalizedPath === '/verify-email';
+      normalizedPath === '/verify-email' ||
+      normalizedPath === '/forgot-password';
     return {
       kind: 'auth',
       redirectTo: isPublicAuthPath ? null : '/',
@@ -49,7 +50,8 @@ export function resolveAuthRoute(params: {
     normalizedPath === MANDATORY_PASSWORD_CHANGE_PATH ||
     normalizedPath === '/login' ||
     normalizedPath === '/signup' ||
-    normalizedPath === '/verify-email'
+    normalizedPath === '/verify-email' ||
+    normalizedPath === '/forgot-password'
   ) {
     return {
       kind: 'workspace',

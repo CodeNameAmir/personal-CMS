@@ -285,7 +285,9 @@ function normalizeUserSession(
   raw: {
     id: string;
     username: string;
+    email?: string | null;
     must_change_password?: boolean;
+    has_password?: boolean;
     provider?: CloudProviderId;
   },
   provider: CloudProviderId = activeCloudProvider
@@ -293,7 +295,9 @@ function normalizeUserSession(
   return {
     id: raw.id,
     username: raw.username,
+    ...(raw.email !== undefined ? { email: raw.email } : {}),
     must_change_password: Boolean(raw.must_change_password),
+    ...(typeof raw.has_password === 'boolean' ? { has_password: raw.has_password } : {}),
     provider: normalizeCloudProvider(raw.provider ?? provider),
   };
 }
@@ -1033,6 +1037,103 @@ export async function verifyEmailOtp(payload: {
   };
 }
 
+export async function requestPasswordReset(payload: {
+  email: string;
+  turnstileToken: string;
+}): Promise<{ ok: boolean; message: string }> {
+  const normalizedEmail = payload.email.trim().toLowerCase();
+
+  const { status, ok, data } = await callPublicAuthEdgeFunction({
+    action: 'request_password_reset',
+    email: normalizedEmail,
+    turnstile_token: payload.turnstileToken,
+  });
+
+  const code = typeof data?.code === 'string' ? data.code : undefined;
+  const message =
+    typeof data?.message === 'string' && data.message.trim()
+      ? data.message.trim()
+      : typeof data?.error === 'string' && data.error.trim()
+        ? data.error.trim()
+        : '';
+
+  if (ok) {
+    return {
+      ok: true,
+      message: message || 'If an account exists for that email, a password reset code has been sent.',
+    };
+  }
+
+  const fallbackMessage =
+    code === 'CAPTCHA_FAILED'
+      ? 'Verification check failed. Please complete the challenge again.'
+      : code === 'OTP_COOLDOWN'
+        ? 'Please wait before requesting another reset code.'
+        : code === 'RATE_LIMITED'
+          ? 'Too many requests. Please try again later.'
+          : code === 'EMAIL_DELIVERY_FAILED'
+            ? 'Could not deliver the reset email right now. Please try again shortly.'
+            : 'Unable to send password reset code. Please try again.';
+
+  throw new ApiError(message || fallbackMessage, status || 400, code);
+}
+
+export async function resetPassword(payload: {
+  email: string;
+  code: string;
+  newPassword: string;
+}): Promise<{ ok: boolean; code?: string; message: string }> {
+  const normalizedEmail = payload.email.trim().toLowerCase();
+  const normalizedCode = payload.code.trim();
+  const cfg = await fetchConfig();
+
+  if (cfg.bffEnabled) {
+    const res = await callBff<{ ok: boolean; code?: string; message?: string }>(
+      '/api/auth/reset-password',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          email: normalizedEmail,
+          code: normalizedCode,
+          newPassword: payload.newPassword,
+        }),
+      },
+      { triggerUnauthorized: false }
+    );
+    return {
+      ok: Boolean(res?.ok),
+      code: res?.code,
+      message:
+        typeof res?.message === 'string' && res.message.trim()
+          ? res.message.trim()
+          : res?.ok
+            ? 'Password reset successfully. You can now sign in.'
+            : 'Invalid reset code.',
+    };
+  }
+
+  const res = await callStaticRpc<{ ok: boolean; code?: string; message?: string }>(
+    'lb_reset_password',
+    {
+      p_email: normalizedEmail,
+      p_code: normalizedCode,
+      p_new_password: payload.newPassword,
+    },
+    { triggerUnauthorized: false }
+  );
+
+  return {
+    ok: Boolean(res?.ok),
+    code: res?.code,
+    message:
+      typeof res?.message === 'string' && res.message.trim()
+        ? res.message.trim()
+        : res?.ok
+          ? 'Password reset successfully. You can now sign in.'
+          : 'Invalid reset code.',
+  };
+}
+
 export async function restoreSession(providerOverride?: CloudProviderId): Promise<UserSession | null> {
   const provider = normalizeCloudProvider(providerOverride ?? activeCloudProvider);
   const epochAtStart = sessionEpoch[provider];
@@ -1160,6 +1261,119 @@ export async function changePassword(
   return {
     ok: true,
     ...(res?.user ? { user: normalizeUserSession(res.user, provider) } : {}),
+  };
+}
+
+export async function setPassword(
+  newPassword: string
+): Promise<{ ok: boolean; user?: UserSession }> {
+  const provider = activeCloudProvider;
+  const epochAtStart = sessionEpoch[provider];
+  const cfg = await fetchConfig();
+  if (cfg.bffEnabled) {
+    const res = await callBff<{ ok: boolean; code?: string; message?: string; user?: UserSession }>(
+      '/api/auth/set-password',
+      {
+        method: 'POST',
+        body: JSON.stringify({ newPassword }),
+      },
+      { triggerUnauthorized: true, provider, expectedEpoch: epochAtStart, source: 'lb_set_password' }
+    );
+    if (!res?.ok) {
+      throw new ApiError(res?.message || 'Could not set password.', 400, res?.code);
+    }
+    bumpSessionEpoch(provider);
+    return {
+      ok: true,
+      ...(res.user ? { user: normalizeUserSession(res.user, provider) } : {}),
+    };
+  }
+
+  const token = requireStaticToken(provider);
+  const res = await callStaticRpc<{
+    ok: boolean;
+    code?: string;
+    message?: string;
+    token?: string;
+    user?: UserSession;
+  }>(
+    'lb_set_password',
+    {
+      p_token: token,
+      p_new_password: newPassword,
+    },
+    {
+      triggerUnauthorized: true,
+      provider,
+      failedToken: token,
+      expectedEpoch: epochAtStart,
+      source: 'lb_set_password',
+    }
+  );
+  if (!res?.ok) {
+    throw new ApiError(res?.message || 'Could not set password.', 400, res?.code);
+  }
+  if (res.token) {
+    setStaticToken(res.token, provider);
+    bumpSessionEpoch(provider);
+  }
+  return {
+    ok: true,
+    ...(res.user ? { user: normalizeUserSession(res.user, provider) } : {}),
+  };
+}
+
+export async function changeUsername(
+  newUsername: string
+): Promise<{ ok: boolean; user?: UserSession }> {
+  const provider = activeCloudProvider;
+  const epochAtStart = sessionEpoch[provider];
+  const cleanUsername = newUsername.trim().toLowerCase();
+  const cfg = await fetchConfig();
+  if (cfg.bffEnabled) {
+    const res = await callBff<{ ok: boolean; code?: string; message?: string; user?: UserSession }>(
+      '/api/auth/change-username',
+      {
+        method: 'POST',
+        body: JSON.stringify({ newUsername: cleanUsername }),
+      },
+      { triggerUnauthorized: true, provider, expectedEpoch: epochAtStart, source: 'lb_change_username' }
+    );
+    if (!res?.ok) {
+      throw new ApiError(res?.message || 'Could not update username.', 400, res?.code);
+    }
+    return {
+      ok: true,
+      ...(res.user ? { user: normalizeUserSession(res.user, provider) } : {}),
+    };
+  }
+
+  const token = requireStaticToken(provider);
+  const res = await callStaticRpc<{
+    ok: boolean;
+    code?: string;
+    message?: string;
+    user?: UserSession;
+  }>(
+    'lb_change_username',
+    {
+      p_token: token,
+      p_new_username: cleanUsername,
+    },
+    {
+      triggerUnauthorized: true,
+      provider,
+      failedToken: token,
+      expectedEpoch: epochAtStart,
+      source: 'lb_change_username',
+    }
+  );
+  if (!res?.ok) {
+    throw new ApiError(res?.message || 'Could not update username.', 400, res?.code);
+  }
+  return {
+    ok: true,
+    ...(res.user ? { user: normalizeUserSession(res.user, provider) } : {}),
   };
 }
 

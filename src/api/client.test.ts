@@ -3,6 +3,7 @@ import test, { beforeEach } from 'node:test';
 import type { AppConfig } from '../types/logbook';
 import {
   changePassword,
+  changeUsername,
   clearPendingSignupCredentials,
   createApiToken,
   createCategory,
@@ -24,11 +25,14 @@ import {
   loginWithGoogle,
   logout,
   publicSignup,
+  requestPasswordReset,
   resendVerificationOtp,
   resetApiClientForTests,
+  resetPassword,
   restoreSession,
   sendWebhookLog,
   setActiveCloudProvider,
+  setPassword,
   setPendingSignupCredentials,
   setUnauthorizedHandler,
   stripVerboseSupabaseMetadata,
@@ -864,3 +868,101 @@ test('stale UNAUTHORIZED response does not wipe a newer Google session or fire u
     globalThis.fetch = origFetch;
   }
 });
+
+test('Static mode supports password reset flow, setPassword token rotation, and changeUsername', async () => {
+  resetApiClientForTests({
+    provider: 'supabase',
+    config: {
+      bffEnabled: false,
+      supabaseUrl: 'https://proj.supabase.co',
+      supabasePublishableKey: 'sb_publishable_test',
+      supabaseConfigured: true,
+      providers: {
+        supabase: {
+          url: 'https://proj.supabase.co',
+          anonKey: 'sb_publishable_test',
+          configured: true,
+        },
+        arianet: { url: '', anonKey: '', configured: false },
+      },
+      turnstileSiteKey: '0xtest',
+    },
+  });
+
+  const seen: Array<{ url: string; body: Record<string, unknown> }> = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+    seen.push({ url, body });
+
+    if (url.endsWith('/functions/v1/public-auth')) {
+      return new Response(
+        JSON.stringify({ ok: true, message: 'If an account exists for that email, a password reset code has been sent.' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.endsWith('/rest/v1/rpc/lb_reset_password')) {
+      return new Response(JSON.stringify({ ok: true, code: 'PASSWORD_RESET', message: 'Reset ok.' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.endsWith('/rest/v1/rpc/lb_login')) {
+      return new Response(
+        JSON.stringify({
+          token: 'lbs_initial',
+          user: { id: 'u1', username: 'g_user', email: 'g@example.com', must_change_password: false, has_password: false },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.endsWith('/rest/v1/rpc/lb_set_password')) {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          token: 'lbs_after_set',
+          user: { id: 'u1', username: 'g_user', email: 'g@example.com', must_change_password: false, has_password: true },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.endsWith('/rest/v1/rpc/lb_change_username')) {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          user: { id: 'u1', username: 'amir.new', email: 'g@example.com', must_change_password: false, has_password: true },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response('{}', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const reqRes = await requestPasswordReset({ email: '  G@Example.com ', turnstileToken: 'tok_123' });
+    assert.equal(reqRes.ok, true);
+    const edgeCall = seen.find((c) => c.url.endsWith('/functions/v1/public-auth'));
+    assert.equal(edgeCall?.body.action, 'request_password_reset');
+    assert.equal(edgeCall?.body.email, 'g@example.com');
+
+    const resetRes = await resetPassword({ email: 'g@example.com', code: '654321', newPassword: 'new-password-123' });
+    assert.equal(resetRes.ok, true);
+
+    const loginRes = await login({ username: 'g_user', password: 'ignored-in-mock' });
+    assert.equal(loginRes.user.has_password, false);
+    assert.equal(loginRes.user.email, 'g@example.com');
+
+    const setPwRes = await setPassword('new-password-123');
+    assert.equal(setPwRes.user?.has_password, true);
+    assert.equal(getStoredStaticSessionTokenForTest('supabase'), 'lbs_after_set');
+
+    const renameRes = await changeUsername('  Amir.New ');
+    assert.equal(renameRes.user?.username, 'amir.new');
+    const renameCall = seen.find((c) => c.url.endsWith('/rest/v1/rpc/lb_change_username'));
+    assert.equal(renameCall?.body.p_new_username, 'amir.new');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+

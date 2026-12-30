@@ -1353,9 +1353,13 @@ interface AccountModalProps {
   lang: Language;
   onChangeLang: (lang: Language) => void;
   username: string;
+  email?: string | null;
+  hasPassword?: boolean;
   theme: ThemeId;
   onChangeTheme: (theme: ThemeId) => void;
+  onChangeUsername: (newUsername: string) => Promise<void>;
   onChangePassword: (currentPass: string, newPass: string) => Promise<void>;
+  onSetPassword: (newPass: string) => Promise<void>;
   categories: Category[];
   tags: Tag[];
   hasActiveFilters: boolean;
@@ -1380,9 +1384,13 @@ export const AccountModal: React.FC<AccountModalProps> = ({
   lang,
   onChangeLang,
   username,
+  email,
+  hasPassword = true,
   theme,
   onChangeTheme,
+  onChangeUsername,
   onChangePassword,
+  onSetPassword,
   categories,
   tags,
   hasActiveFilters,
@@ -1407,6 +1415,16 @@ export const AccountModal: React.FC<AccountModalProps> = ({
   const [activeTab, setActiveTab] = useState<'general' | 'taxonomy' | 'data' | 'webhooks'>('general');
   const [exportingFormat, setExportingFormat] = useState<'json' | 'csv' | null>(null);
   const [exportedFeedback, setExportedFeedback] = useState<'json' | 'csv' | null>(null);
+
+  // Username form state
+  const [newUsernameInput, setNewUsernameInput] = useState(username);
+  const [savingUsername, setSavingUsername] = useState(false);
+  const [usernameMsg, setUsernameMsg] = useState('');
+  const [usernameErr, setUsernameErr] = useState('');
+
+  useEffect(() => {
+    setNewUsernameInput(username);
+  }, [username]);
 
   // Password form state
   const [currentPass, setCurrentPass] = useState('');
@@ -1440,6 +1458,27 @@ export const AccountModal: React.FC<AccountModalProps> = ({
       .finally(() => setLoadingTokens(false));
   }, [activeTab]);
 
+  const handleUsernameSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setUsernameMsg('');
+    setUsernameErr('');
+    const cleaned = newUsernameInput.trim().toLowerCase();
+    if (!/^[a-z0-9][a-z0-9._-]{1,63}$/.test(cleaned)) {
+      setUsernameErr(t('usernameInvalid'));
+      return;
+    }
+    setSavingUsername(true);
+    try {
+      await onChangeUsername(cleaned);
+      setNewUsernameInput(cleaned);
+      setUsernameMsg(t('usernameUpdated'));
+    } catch (error) {
+      setUsernameErr(error instanceof Error ? error.message : 'Update failed');
+    } finally {
+      setSavingUsername(false);
+    }
+  };
+
   const handlePasswordSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setMsg('');
@@ -1458,8 +1497,13 @@ export const AccountModal: React.FC<AccountModalProps> = ({
     }
     setSaving(true);
     try {
-      await onChangePassword(currentPass, newPass);
-      setMsg(t('passwordUpdated'));
+      if (hasPassword) {
+        await onChangePassword(currentPass, newPass);
+        setMsg(t('passwordUpdated'));
+      } else {
+        await onSetPassword(newPass);
+        setMsg(t('passwordSetSuccess'));
+      }
       setCurrentPass('');
       setNewPass('');
       setConfirmPass('');
@@ -1634,16 +1678,26 @@ export const AccountModal: React.FC<AccountModalProps> = ({
 
         {activeTab === 'general' && (
           <div className="space-y-6">
-            <div className="flex items-center justify-between p-3.5 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs">
-              <div>
+            <div className="flex items-center justify-between gap-4 p-3.5 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs">
+              <div className="min-w-0">
                 <div className="text-[var(--text-muted)]">{t('signedInAs')}</div>
-                <div className="mt-0.5 text-sm font-medium text-[var(--text-primary)]">{username}</div>
+                <div className="mt-0.5 text-sm font-medium text-[var(--text-primary)] truncate">{username}</div>
+                {email && (
+                  <div className="mt-0.5 text-[11px] text-[var(--text-secondary)] truncate" dir="ltr">
+                    {email}
+                  </div>
+                )}
               </div>
-              <div className="text-end">
+              <div className="text-end shrink-0">
                 <div className="text-[var(--text-muted)]">{t('storageLabel')}</div>
                 <div className="mt-0.5 font-mono text-[var(--text-primary)]">
                   {t(getProviderStorageLabelKey(activeProvider))}
                 </div>
+                {!hasPassword && (
+                  <div className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
+                    {t('googleAccountLabel')}
+                  </div>
+                )}
               </div>
             </div>
 
@@ -1714,24 +1768,68 @@ export const AccountModal: React.FC<AccountModalProps> = ({
               </div>
             </div>
 
-            {/* Change Password */}
-            <form onSubmit={handlePasswordSubmit} className="space-y-3 pt-4 border-t border-[var(--border-hairline)]">
-              <h3 className="text-xs font-semibold text-[var(--text-primary)]">{t('changePassword')}</h3>
-              <div>
-                <label htmlFor="cp-cur" className="block text-xs text-[var(--text-secondary)] mb-1">
-                  {t('currentPassword')}
-                </label>
-                <input
-                  id="cp-cur"
-                  type="password"
-                  dir="ltr"
-                  maxLength={MAX_PASSWORD_LENGTH}
-                  value={currentPass}
-                  onChange={(e) => setCurrentPass(e.target.value)}
-                  required
-                  className="w-full px-3 py-1.5 text-sm rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)]"
-                />
+            {/* Change Username */}
+            <form onSubmit={handleUsernameSubmit} className="space-y-3 pt-4 border-t border-[var(--border-hairline)]">
+              <h3 className="text-xs font-semibold text-[var(--text-primary)]">{t('changeUsername')}</h3>
+              <div className="flex flex-col sm:flex-row gap-2.5">
+                <div className="flex-1">
+                  <label htmlFor="cu-new" className="sr-only">
+                    {t('newUsername')}
+                  </label>
+                  <input
+                    id="cu-new"
+                    type="text"
+                    dir="ltr"
+                    autoComplete="username"
+                    maxLength={64}
+                    value={newUsernameInput}
+                    onChange={(e) => setNewUsernameInput(e.target.value)}
+                    placeholder={t('newUsername')}
+                    required
+                    className="w-full px-3 py-1.5 text-sm rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)]"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={savingUsername || newUsernameInput.trim().toLowerCase() === username.toLowerCase()}
+                  className="px-3.5 py-1.5 text-xs font-medium rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-strong)] hover:bg-[var(--bg-hover)] disabled:opacity-50 shrink-0"
+                >
+                  {savingUsername ? t('updating') : t('updateUsername')}
+                </button>
               </div>
+              {usernameErr && <div className="text-xs text-red-400">{usernameErr}</div>}
+              {usernameMsg && <div className="text-xs text-emerald-400">{usernameMsg}</div>}
+            </form>
+
+            {/* Set or Change Password */}
+            <form onSubmit={handlePasswordSubmit} className="space-y-3 pt-4 border-t border-[var(--border-hairline)]">
+              <div>
+                <h3 className="text-xs font-semibold text-[var(--text-primary)]">
+                  {hasPassword ? t('changePassword') : t('setPassword')}
+                </h3>
+                {!hasPassword && (
+                  <p className="mt-1 text-xs text-[var(--text-secondary)]">
+                    {t('setPasswordDesc')}
+                  </p>
+                )}
+              </div>
+              {hasPassword && (
+                <div>
+                  <label htmlFor="cp-cur" className="block text-xs text-[var(--text-secondary)] mb-1">
+                    {t('currentPassword')}
+                  </label>
+                  <input
+                    id="cp-cur"
+                    type="password"
+                    dir="ltr"
+                    maxLength={MAX_PASSWORD_LENGTH}
+                    value={currentPass}
+                    onChange={(e) => setCurrentPass(e.target.value)}
+                    required
+                    className="w-full px-3 py-1.5 text-sm rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)]"
+                  />
+                </div>
+              )}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label htmlFor="cp-new" className="block text-xs text-[var(--text-secondary)] mb-1">
@@ -1771,9 +1869,9 @@ export const AccountModal: React.FC<AccountModalProps> = ({
               <button
                 type="submit"
                 disabled={saving}
-                className="px-3.5 py-1.5 text-xs font-medium rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-strong)] hover:bg-[var(--bg-hover)]"
+                className="px-3.5 py-1.5 text-xs font-medium rounded-lg bg-[var(--bg-elevated)] border border-[var(--border-strong)] hover:bg-[var(--bg-hover)] disabled:opacity-50"
               >
-                {saving ? t('updating') : t('updatePassword')}
+                {saving ? t('updating') : hasPassword ? t('updatePassword') : t('savePassword')}
               </button>
             </form>
 

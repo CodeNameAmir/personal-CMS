@@ -231,7 +231,13 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
 
       const result = await rpc<{
         token: string;
-        user: { id: string; username: string; must_change_password?: boolean };
+        user: {
+          id: string;
+          username: string;
+          email?: string | null;
+          must_change_password?: boolean;
+          has_password?: boolean;
+        };
       }>(
         'lb_login',
         {
@@ -246,7 +252,11 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
         user: {
           id: result.user.id,
           username: result.user.username,
+          ...(result.user.email !== undefined ? { email: result.user.email } : {}),
           must_change_password: Boolean(result.user.must_change_password),
+          ...(typeof result.user.has_password === 'boolean'
+            ? { has_password: result.user.has_password }
+            : {}),
           provider,
         },
       });
@@ -277,7 +287,13 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
       const result = await publicAuth<{
         ok?: boolean;
         token?: string;
-        user?: { id: string; username: string; must_change_password?: boolean };
+        user?: {
+          id: string;
+          username: string;
+          email?: string | null;
+          must_change_password?: boolean;
+          has_password?: boolean;
+        };
         code?: string;
         message?: string;
       }>(
@@ -301,7 +317,11 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
         user: {
           id: result.user.id,
           username: result.user.username,
+          ...(result.user.email !== undefined ? { email: result.user.email } : {}),
           must_change_password: Boolean(result.user.must_change_password),
+          ...(typeof result.user.has_password === 'boolean'
+            ? { has_password: result.user.has_password }
+            : {}),
           provider,
         },
       });
@@ -345,11 +365,57 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
     }
   });
 
+  router.post('/auth/reset-password', requireJsonContentType, async (req, res, next) => {
+    try {
+      const ip = getClientIp(req);
+      const body = requireBodyObject(req);
+      const provider = getRequestProvider(req);
+      const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+      const code = typeof body.code === 'string' ? body.code.trim() : '';
+      const newPassword = body.newPassword;
+
+      if (!(await enforceLimit(res, 'reset_pw_ip', ip, 20, 15 * 60_000))) return;
+      if (!(await enforceLimit(res, 'reset_pw_addr', `${provider}:${email || 'empty'}`, 12, 15 * 60_000))) return;
+
+      if (!email || email.length > 254 || !email.includes('@') || !/^\d{6}$/.test(code)) {
+        throw new BffError('Please enter a valid email address and 6-digit reset code.', 400, 'VALIDATION_ERROR');
+      }
+      const pwError = validatePassword(newPassword);
+      if (pwError) {
+        throw new BffError(pwError, 400, 'VALIDATION_ERROR');
+      }
+
+      const result = await rpc<{
+        ok: boolean;
+        code?: string;
+        message?: string;
+      }>(
+        'lb_reset_password',
+        {
+          p_email: email,
+          p_code: code,
+          p_new_password: newPassword,
+        },
+        { provider }
+      );
+
+      res.json(result);
+    } catch (err) {
+      next(err);
+    }
+  });
+
   router.get('/auth/me', async (req, res, next) => {
     const provider = getRequestProvider(req);
     try {
       const { token } = requireSessionFromCookie(req);
-      const user = await rpc<{ id: string; username: string; must_change_password?: boolean }>(
+      const user = await rpc<{
+        id: string;
+        username: string;
+        email?: string | null;
+        must_change_password?: boolean;
+        has_password?: boolean;
+      }>(
         'lb_me',
         { p_token: token },
         { provider }
@@ -358,7 +424,9 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
         user: {
           id: user.id,
           username: user.username,
+          ...(user.email !== undefined ? { email: user.email } : {}),
           must_change_password: Boolean(user.must_change_password),
+          ...(typeof user.has_password === 'boolean' ? { has_password: user.has_password } : {}),
           provider,
         },
       });
@@ -404,7 +472,13 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
       const result = await rpc<{
         ok: boolean;
         token?: string;
-        user?: { id: string; username: string; must_change_password?: boolean };
+        user?: {
+          id: string;
+          username: string;
+          email?: string | null;
+          must_change_password?: boolean;
+          has_password?: boolean;
+        };
       }>(
         'lb_change_password',
         {
@@ -426,7 +500,145 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
               user: {
                 id: result.user.id,
                 username: result.user.username,
+                ...(result.user.email !== undefined ? { email: result.user.email } : {}),
                 must_change_password: Boolean(result.user.must_change_password),
+                ...(typeof result.user.has_password === 'boolean'
+                  ? { has_password: result.user.has_password }
+                  : {}),
+                provider,
+              },
+            }
+          : {}),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/auth/set-password', requireJsonContentType, async (req, res, next) => {
+    try {
+      const { token, provider } = requireSessionFromCookie(req);
+      const ip = getClientIp(req);
+      if (!(await enforceLimit(res, 'set_pw', ip, 10, 15 * 60_000))) return;
+
+      const body = requireBodyObject(req);
+      const newPassword = body.newPassword;
+      const pwError = validatePassword(newPassword);
+      if (pwError) {
+        throw new BffError(pwError, 400, 'VALIDATION_ERROR');
+      }
+
+      const result = await rpc<{
+        ok: boolean;
+        code?: string;
+        message?: string;
+        token?: string;
+        user?: {
+          id: string;
+          username: string;
+          email?: string | null;
+          must_change_password?: boolean;
+          has_password?: boolean;
+        };
+      }>(
+        'lb_set_password',
+        {
+          p_token: token,
+          p_new_password: newPassword,
+        },
+        { provider }
+      );
+
+      if (!result?.ok) {
+        throw new BffError(
+          result?.message || 'Could not set password.',
+          result?.code === 'PASSWORD_ALREADY_SET' ? 409 : 400,
+          result?.code || 'SET_PASSWORD_FAILED'
+        );
+      }
+
+      if (result.token) {
+        const rememberMe = getRememberPreferenceCookie(req, provider);
+        setSessionCookie(res, req, result.token, provider, { rememberMe });
+      }
+      res.json({
+        ok: true,
+        ...(result.user
+          ? {
+              user: {
+                id: result.user.id,
+                username: result.user.username,
+                ...(result.user.email !== undefined ? { email: result.user.email } : {}),
+                must_change_password: Boolean(result.user.must_change_password),
+                ...(typeof result.user.has_password === 'boolean'
+                  ? { has_password: result.user.has_password }
+                  : {}),
+                provider,
+              },
+            }
+          : {}),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/auth/change-username', requireJsonContentType, async (req, res, next) => {
+    try {
+      const { token, provider } = requireSessionFromCookie(req);
+      const ip = getClientIp(req);
+      if (!(await enforceLimit(res, 'change_user', ip, 10, 15 * 60_000))) return;
+
+      const body = requireBodyObject(req);
+      const rawUsername = typeof body.newUsername === 'string' ? normalizeUsername(body.newUsername) : '';
+      if (!isValidUsername(rawUsername)) {
+        throw new BffError(
+          'Username must be 2-64 characters using lowercase letters, numbers, dots, underscores, or hyphens.',
+          400,
+          'INVALID_USERNAME'
+        );
+      }
+
+      const result = await rpc<{
+        ok: boolean;
+        code?: string;
+        message?: string;
+        user?: {
+          id: string;
+          username: string;
+          email?: string | null;
+          must_change_password?: boolean;
+          has_password?: boolean;
+        };
+      }>(
+        'lb_change_username',
+        {
+          p_token: token,
+          p_new_username: rawUsername,
+        },
+        { provider }
+      );
+
+      if (!result?.ok) {
+        throw new BffError(
+          result?.message || 'Could not update username.',
+          result?.code === 'USERNAME_TAKEN' ? 409 : 400,
+          result?.code || 'CHANGE_USERNAME_FAILED'
+        );
+      }
+
+      res.json({
+        ok: true,
+        ...(result.user
+          ? {
+              user: {
+                id: result.user.id,
+                username: result.user.username,
+                ...(result.user.email !== undefined ? { email: result.user.email } : {}),
+                must_change_password: Boolean(result.user.must_change_password),
+                ...(typeof result.user.has_password === 'boolean'
+                  ? { has_password: result.user.has_password }
+                  : {}),
                 provider,
               },
             }

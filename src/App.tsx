@@ -16,12 +16,14 @@ import {
   ApiError,
   bulkLogsAction,
   changePassword,
+  changeUsername,
   createCategory,
   createLog,
   createTag,
   deleteCategory,
   deleteLog,
   deleteTag,
+  setPassword,
   downloadExportLogs,
   downloadSelectedLogs,
   fetchSupabaseSchema,
@@ -1350,10 +1352,33 @@ export default function App() {
           lang={lang}
           onChangeLang={setLang}
           username={user.username}
+          email={user.email}
+          hasPassword={user.has_password !== false}
           theme={theme}
           onChangeTheme={setTheme}
+          onChangeUsername={async (nextUsername) => {
+            const res = await changeUsername(nextUsername);
+            if (res.user) {
+              setUser(res.user);
+            } else {
+              setUser((prev) => (prev ? { ...prev, username: nextUsername } : prev));
+            }
+          }}
           onChangePassword={async (cur, next) => {
-            await changePassword(cur, next);
+            const res = await changePassword(cur, next);
+            if (res.user) {
+              setUser(res.user);
+            } else {
+              setUser((prev) => (prev ? { ...prev, has_password: true, must_change_password: false } : prev));
+            }
+          }}
+          onSetPassword={async (next) => {
+            const res = await setPassword(next);
+            if (res.user) {
+              setUser(res.user);
+            } else {
+              setUser((prev) => (prev ? { ...prev, has_password: true, must_change_password: false } : prev));
+            }
           }}
           categories={categories}
           tags={tags}

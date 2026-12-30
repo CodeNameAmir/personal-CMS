@@ -1275,3 +1275,119 @@ test('Password login rememberMe=false sets 12h cookie and change-password preser
     }
   );
 });
+
+test('BFF reset-password, set-password, and change-username enforce validation and session rotation', async () => {
+  const calls: Array<{ fn: string; params: Record<string, unknown> }> = [];
+  await withTestServer(
+    (fn, params) => {
+      calls.push({ fn, params });
+      if (fn === 'lb_reset_password') {
+        return { ok: true, code: 'PASSWORD_RESET', message: 'Password reset successfully.' };
+      }
+      if (fn === 'lb_set_password') {
+        if (params.p_token === 'lbs_has_pw_tok') {
+          return { ok: false, code: 'PASSWORD_ALREADY_SET', message: 'A password is already set.' };
+        }
+        return {
+          ok: true,
+          token: 'lbs_after_set_pw',
+          user: {
+            id: '44444444-4444-4444-8444-444444444444',
+            username: 'google_user',
+            email: 'g@example.com',
+            must_change_password: false,
+            has_password: true,
+          },
+        };
+      }
+      if (fn === 'lb_change_username') {
+        return {
+          ok: true,
+          user: {
+            id: '44444444-4444-4444-8444-444444444444',
+            username: params.p_new_username,
+            email: 'g@example.com',
+            must_change_password: false,
+            has_password: true,
+          },
+        };
+      }
+      return null;
+    },
+    async (baseUrl) => {
+      // Invalid reset code rejected
+      const badReset = await fetch(`${baseUrl}/api/auth/reset-password`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
+        body: JSON.stringify({ email: 'g@example.com', code: '123', newPassword: 'new-password-123' }),
+      });
+      assert.equal(badReset.status, 400);
+
+      // Valid reset code succeeds
+      const okReset = await fetch(`${baseUrl}/api/auth/reset-password`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
+        body: JSON.stringify({ email: 'g@example.com', code: '123456', newPassword: 'new-password-123' }),
+      });
+      assert.equal(okReset.status, 200);
+      assert.equal((await okReset.json()).ok, true);
+
+      // set-password rejects when already set
+      const conflictSet = await fetch(`${baseUrl}/api/auth/set-password`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+          Cookie: 'lb_session=lbs_has_pw_tok; lb_remember=1',
+        },
+        body: JSON.stringify({ newPassword: 'new-password-123' }),
+      });
+      assert.equal(conflictSet.status, 409);
+
+      // set-password succeeds for Google-only account and rotates cookie preserving 30d TTL
+      const okSet = await fetch(`${baseUrl}/api/auth/set-password`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+          Cookie: 'lb_session=lbs_google_tok; lb_remember=1',
+        },
+        body: JSON.stringify({ newPassword: 'new-password-123' }),
+      });
+      assert.equal(okSet.status, 200);
+      const setJson = await okSet.json();
+      assert.equal(setJson.user.has_password, true);
+      const setCookie = okSet.headers.get('set-cookie') || '';
+      assert.match(setCookie, /lb_session=lbs_after_set_pw/);
+      assert.match(setCookie, /Max-Age=2592000/i);
+
+      // change-username validates format and forwards normalized username
+      const badUser = await fetch(`${baseUrl}/api/auth/change-username`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+          Cookie: 'lb_session=lbs_after_set_pw',
+        },
+        body: JSON.stringify({ newUsername: 'a' }),
+      });
+      assert.equal(badUser.status, 400);
+
+      const okUser = await fetch(`${baseUrl}/api/auth/change-username`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+          Cookie: 'lb_session=lbs_after_set_pw',
+        },
+        body: JSON.stringify({ newUsername: '  Amir.New  ' }),
+      });
+      assert.equal(okUser.status, 200);
+      assert.equal((await okUser.json()).user.username, 'amir.new');
+    }
+  );
+  assert.ok(calls.some((c) => c.fn === 'lb_reset_password'));
+  assert.ok(calls.some((c) => c.fn === 'lb_set_password'));
+  assert.ok(calls.some((c) => c.fn === 'lb_change_username' && c.params.p_new_username === 'amir.new'));
+});
+
