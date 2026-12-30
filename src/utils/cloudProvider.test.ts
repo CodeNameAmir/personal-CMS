@@ -12,6 +12,7 @@ import {
   getProviderStorageLabelKey,
   getStaticSessionStorageKey,
   isNetworkOnlyUrl,
+  isUnsupportedGoogleHttpOrigin,
   normalizeCloudProvider,
   STATIC_SESSION_STORAGE_KEYS,
 } from './cloudProvider';
@@ -62,6 +63,8 @@ test('isNetworkOnlyUrl treats Arianet, Supabase, Turnstile, and API routes as st
   assert.equal(isNetworkOnlyUrl('https://demo.supabase.co/rest/v1/rpc/lb_login', origin), true);
   assert.equal(isNetworkOnlyUrl('https://demo.supabase.in/functions/v1/public-auth', origin), true);
   assert.equal(isNetworkOnlyUrl('https://challenges.cloudflare.com/turnstile/v0/api.js', origin), true);
+  assert.equal(isNetworkOnlyUrl('https://accounts.google.com/gsi/client', origin), true);
+  assert.equal(isNetworkOnlyUrl('https://oauth2.googleapis.com/tokeninfo', origin), true);
   assert.equal(isNetworkOnlyUrl('/api/workspace', origin), true);
   assert.equal(isNetworkOnlyUrl('/api', origin), true);
   assert.equal(isNetworkOnlyUrl('https://other.example.com/rest/v1/rpc/lb_login', origin), true);
@@ -71,6 +74,16 @@ test('isNetworkOnlyUrl treats Arianet, Supabase, Turnstile, and API routes as st
   assert.equal(isNetworkOnlyUrl('/assets/index-abc123.js', origin), false);
   assert.equal(isNetworkOnlyUrl('/manifest.webmanifest', origin), false);
   assert.equal(isNetworkOnlyUrl('/', origin), false);
+});
+
+test('isUnsupportedGoogleHttpOrigin flags plain-HTTP non-loopback IPv4 origins only', () => {
+  assert.equal(isUnsupportedGoogleHttpOrigin('http://192.168.1.5:3000'), true);
+  assert.equal(isUnsupportedGoogleHttpOrigin('http://10.0.0.2:8080'), true);
+  assert.equal(isUnsupportedGoogleHttpOrigin('http://172.16.0.4:3000'), true);
+  assert.equal(isUnsupportedGoogleHttpOrigin('http://localhost:3000'), false);
+  assert.equal(isUnsupportedGoogleHttpOrigin('http://127.0.0.1:3000'), false);
+  assert.equal(isUnsupportedGoogleHttpOrigin('https://192.168.1.5:3000'), false);
+  assert.equal(isUnsupportedGoogleHttpOrigin('https://log.example.com'), false);
 });
 
 test('public/sw.js never intercepts or caches Arianet, Supabase, /api/*, Turnstile, or non-GET requests', async () => {

@@ -51,6 +51,7 @@ jobs:
           VITE_ARIANET_URL: ${{ secrets.VITE_ARIANET_URL || vars.VITE_ARIANET_URL }}
           VITE_ARIANET_ANON_KEY: ${{ secrets.VITE_ARIANET_ANON_KEY || vars.VITE_ARIANET_ANON_KEY }}
           VITE_TURNSTILE_SITE_KEY: ${{ secrets.VITE_TURNSTILE_SITE_KEY || vars.VITE_TURNSTILE_SITE_KEY }}
+          VITE_GOOGLE_WEB_CLIENT_ID: ${{ secrets.VITE_GOOGLE_WEB_CLIENT_ID || vars.VITE_GOOGLE_WEB_CLIENT_ID || secrets.GOOGLE_WEB_CLIENT_ID || vars.GOOGLE_WEB_CLIENT_ID }}
 
       - name: Deploy to ArvanCloud Object Storage
         env:

@@ -178,6 +178,7 @@ export default function App() {
   const [provider, setProvider] = useState<CloudProviderId>(() => getActiveCloudProvider());
   const [user, setUser] = useState<UserSession | null>(null);
   const [restoringSession, setRestoringSession] = useState<boolean>(true);
+  const [sessionExpiredMessage, setSessionExpiredMessage] = useState<string | null>(null);
   const sessionRequestIdRef = useRef<number>(0);
   const [pathname, setPathname] = useState<string>(() =>
     typeof window !== 'undefined' ? normalizeAppPathname(window.location.pathname) : '/'
@@ -273,10 +274,12 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    setUnauthorizedHandler(() => {
+    setUnauthorizedHandler((reason) => {
+      const msg = reason && reason.trim() ? reason.trim() : getTranslator(lang)('sessionExpired');
+      setSessionExpiredMessage(msg);
       setUser(null);
       clearWorkspaceState();
-      pushToast(getTranslator(lang)('sessionExpired'), 'error');
+      pushToast(msg, 'error');
     });
   }, [pushToast, lang, clearWorkspaceState]);
 
@@ -293,6 +296,7 @@ export default function App() {
       const normalized = setActiveCloudProvider(nextProvider);
       setProvider(normalized);
       setUser(null);
+      setSessionExpiredMessage(null);
       clearWorkspaceState();
       setSupabaseSqlPrompt(null);
       setPage(1);
@@ -906,6 +910,8 @@ export default function App() {
 
   const handleLogout = async () => {
     setUserMenuOpen(false);
+    sessionRequestIdRef.current += 1;
+    setSessionExpiredMessage(null);
     await logout();
     setUser(null);
     clearWorkspaceState();
@@ -934,7 +940,11 @@ export default function App() {
         onNavigate={navigateTo}
         onChangeTheme={setTheme}
         onChangeLang={setLang}
+        sessionExpiredMessage={sessionExpiredMessage}
+        onClearSessionExpiredMessage={() => setSessionExpiredMessage(null)}
         onAuthenticated={(loggedInUser) => {
+          sessionRequestIdRef.current += 1;
+          setSessionExpiredMessage(null);
           clearWorkspaceState();
           setUser(loggedInUser);
           setPage(1);

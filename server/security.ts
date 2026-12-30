@@ -227,7 +227,18 @@ export function isHttpsRequest(req: Request): boolean {
   return false;
 }
 
-export function buildSessionCookieAttributes(req: Request, clear = false): string[] {
+export const SESSION_REMEMBER_TTL_SEC = 30 * 24 * 60 * 60; // 30 days
+export const SESSION_SHORT_TTL_SEC = 12 * 60 * 60; // 12 hours
+
+export function getSessionRememberCookieName(provider: SessionProviderId = 'supabase'): string {
+  return provider === 'arianet' ? 'lb_remember_arianet' : 'lb_remember';
+}
+
+export function buildSessionCookieAttributes(
+  req: Request,
+  clear = false,
+  maxAgeSec = SESSION_REMEMBER_TTL_SEC
+): string[] {
   const isHttps = isHttpsRequest(req);
   const envSameSite = (process.env.COOKIE_SAME_SITE || '').trim().toLowerCase();
 
@@ -235,7 +246,7 @@ export function buildSessionCookieAttributes(req: Request, clear = false): strin
   if (clear) {
     attrs.push('Max-Age=0');
   } else {
-    attrs.push('Max-Age=604800'); // 7 days
+    attrs.push(`Max-Age=${maxAgeSec}`);
   }
 
   if (isHttps) {
@@ -256,15 +267,29 @@ export function buildSessionCookieAttributes(req: Request, clear = false): strin
   return attrs;
 }
 
+export function getRememberPreferenceCookie(req: Request, provider: SessionProviderId = 'supabase'): boolean {
+  const cookies = parseCookies(req.headers.cookie);
+  const raw = cookies[getSessionRememberCookieName(provider)];
+  if (raw === '0') return false;
+  return true;
+}
+
 export function setSessionCookie(
   res: Response,
   req: Request,
   token: string,
-  provider: SessionProviderId = 'supabase'
+  provider: SessionProviderId = 'supabase',
+  options: { rememberMe?: boolean } = {}
 ): void {
-  const attrs = buildSessionCookieAttributes(req, false);
+  const rememberMe = options.rememberMe !== false;
+  const maxAgeSec = rememberMe ? SESSION_REMEMBER_TTL_SEC : SESSION_SHORT_TTL_SEC;
+  const attrs = buildSessionCookieAttributes(req, false, maxAgeSec);
   const name = getSessionCookieName(provider);
-  res.setHeader('Set-Cookie', `${name}=${encodeURIComponent(token)}; ${attrs.join('; ')}`);
+  const rememberName = getSessionRememberCookieName(provider);
+  res.setHeader('Set-Cookie', [
+    `${name}=${encodeURIComponent(token)}; ${attrs.join('; ')}`,
+    `${rememberName}=${rememberMe ? '1' : '0'}; ${attrs.join('; ')}`,
+  ]);
 }
 
 export function clearSessionCookie(
@@ -274,7 +299,11 @@ export function clearSessionCookie(
 ): void {
   const attrs = buildSessionCookieAttributes(req, true);
   const name = getSessionCookieName(provider);
-  res.setHeader('Set-Cookie', `${name}=; ${attrs.join('; ')}`);
+  const rememberName = getSessionRememberCookieName(provider);
+  res.setHeader('Set-Cookie', [
+    `${name}=; ${attrs.join('; ')}`,
+    `${rememberName}=; ${attrs.join('; ')}`,
+  ]);
 }
 
 export function getSessionCookie(req: Request, provider: SessionProviderId = 'supabase'): string | null {

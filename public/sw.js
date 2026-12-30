@@ -6,6 +6,7 @@
  *   - *.supabase.co, *.supabase.in
  *   - baas.arianet.app, *.baas.arianet.app
  *   - challenges.cloudflare.com
+ *   - accounts.google.com, oauth2.googleapis.com
  * Safe same-origin static assets use Stale-While-Revalidate.
  * HTML navigation uses Network-First with cached app-shell fallback.
  */
@@ -52,9 +53,11 @@ function isNetworkOnlyRequest(request) {
     return true;
   }
 
-  // Cloud BaaS and Cloudflare Turnstile origins
+  // Cloud BaaS, Cloudflare Turnstile, and Google Identity Services origins
   if (
     host === 'challenges.cloudflare.com' ||
+    host === 'accounts.google.com' ||
+    host === 'oauth2.googleapis.com' ||
     host.endsWith('.supabase.co') ||
     host.endsWith('.supabase.in') ||
     host === 'baas.arianet.app' ||

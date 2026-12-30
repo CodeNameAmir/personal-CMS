@@ -1123,5 +1123,155 @@ test('BFF /api/workspace and /api/logs/export send strictly canonical schema.sql
   );
 });
 
+test('Google Sign-In BFF route sets isolated remember-me cookies, omits raw token, and validates inputs', async () => {
+  const publicAuthCalls: Array<{ payload: Record<string, unknown>; provider?: string }> = [];
+  const prevGoogleClientId = process.env.GOOGLE_WEB_CLIENT_ID;
+  process.env.GOOGLE_WEB_CLIENT_ID = 'test-client-123.apps.googleusercontent.com';
 
+  try {
+    await withTestServer(
+      () => null,
+      async (baseUrl) => {
+        // GET /api/config exposes public googleWebClientId and CSP allows Google Identity Services
+        const configRes = await fetch(`${baseUrl}/api/config`);
+        assert.equal(configRes.status, 200);
+        const csp = configRes.headers.get('content-security-policy') || '';
+        assert.match(csp, /https:\/\/accounts\.google\.com/);
+        assert.match(csp, /https:\/\/oauth2\.googleapis\.com/);
+        const configBody = (await configRes.json()) as { googleWebClientId?: string };
+        assert.equal(configBody.googleWebClientId, 'test-client-123.apps.googleusercontent.com');
 
+        // Reject missing/invalid id_token
+        const badTokenRes = await fetch(`${baseUrl}/api/auth/login/google`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: JSON.stringify({ id_token: '' }),
+        });
+        assert.equal(badTokenRes.status, 400);
+
+        // Reject non-boolean rememberMe
+        const badRememberRes = await fetch(`${baseUrl}/api/auth/login/google`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+          },
+          body: JSON.stringify({ id_token: 'valid.google.idtoken', rememberMe: 'yes' }),
+        });
+        assert.equal(badRememberRes.status, 400);
+
+        // Valid Google login with rememberMe: true -> 30d cookie, provider forwarded, no raw token in body
+        const okRememberRes = await fetch(`${baseUrl}/api/auth/login/google`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+            'X-Cloud-Provider': 'arianet',
+          },
+          body: JSON.stringify({ id_token: 'valid.google.idtoken', rememberMe: true }),
+        });
+        assert.equal(okRememberRes.status, 200);
+        const okRememberBody = (await okRememberRes.json()) as Record<string, unknown>;
+        assert.equal('token' in okRememberBody, false);
+        assert.equal((okRememberBody.user as { provider?: string }).provider, 'arianet');
+        const rememberCookie = okRememberRes.headers.get('set-cookie') || '';
+        assert.match(rememberCookie, /lb_session_arianet=lbs_google_aria_tok/);
+        assert.match(rememberCookie, /Max-Age=2592000/i);
+        assert.match(rememberCookie, /lb_remember_arianet=1/);
+        assert.equal(publicAuthCalls[0].provider, 'arianet');
+        assert.equal(publicAuthCalls[0].payload.action, 'google_login');
+
+        // Valid Google login with rememberMe: false -> 12h cookie
+        const okShortRes = await fetch(`${baseUrl}/api/auth/login/google`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'XMLHttpRequest',
+            'X-Cloud-Provider': 'supabase',
+          },
+          body: JSON.stringify({ id_token: 'valid.google.idtoken', rememberMe: false }),
+        });
+        assert.equal(okShortRes.status, 200);
+        const shortCookie = okShortRes.headers.get('set-cookie') || '';
+        assert.match(shortCookie, /lb_session=lbs_google_supa_tok/);
+        assert.match(shortCookie, /Max-Age=43200/i);
+        assert.match(shortCookie, /lb_remember=0/);
+      },
+      {
+        publicAuthCaller: async <T>(payload: Record<string, unknown>, options?: { provider?: string }) => {
+          const provider = options?.provider || 'supabase';
+          publicAuthCalls.push({ payload, provider });
+          return {
+            ok: true,
+            token: provider === 'arianet' ? 'lbs_google_aria_tok' : 'lbs_google_supa_tok',
+            user: {
+              id: '22222222-2222-4222-8222-222222222222',
+              username: 'google.user',
+              must_change_password: false,
+            },
+          } as T;
+        },
+      }
+    );
+  } finally {
+    if (prevGoogleClientId === undefined) {
+      delete process.env.GOOGLE_WEB_CLIENT_ID;
+    } else {
+      process.env.GOOGLE_WEB_CLIENT_ID = prevGoogleClientId;
+    }
+  }
+});
+
+test('Password login rememberMe=false sets 12h cookie and change-password preserves that preference', async () => {
+  await withTestServer(
+    (fn) => {
+      if (fn === 'lb_login') {
+        return {
+          token: 'lbs_short_tok',
+          user: { id: '33333333-3333-4333-8333-333333333333', username: 'alice' },
+        };
+      }
+      if (fn === 'lb_change_password') {
+        return {
+          ok: true,
+          token: 'lbs_short_rotated_tok',
+          user: { id: '33333333-3333-4333-8333-333333333333', username: 'alice', must_change_password: false },
+        };
+      }
+      return null;
+    },
+    async (baseUrl) => {
+      const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+        },
+        body: JSON.stringify({ username: 'alice', password: 'old-password-123', rememberMe: false }),
+      });
+      assert.equal(loginRes.status, 200);
+      const loginCookie = loginRes.headers.get('set-cookie') || '';
+      assert.match(loginCookie, /lb_session=lbs_short_tok/);
+      assert.match(loginCookie, /Max-Age=43200/i);
+      assert.match(loginCookie, /lb_remember=0/);
+
+      const changeRes = await fetch(`${baseUrl}/api/auth/change-password`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'XMLHttpRequest',
+          Cookie: 'lb_session=lbs_short_tok; lb_remember=0',
+        },
+        body: JSON.stringify({ currentPassword: 'old-password-123', newPassword: 'new-password-456' }),
+      });
+      assert.equal(changeRes.status, 200);
+      const rotatedCookie = changeRes.headers.get('set-cookie') || '';
+      assert.match(rotatedCookie, /lb_session=lbs_short_rotated_tok/);
+      assert.match(rotatedCookie, /Max-Age=43200/i);
+      assert.match(rotatedCookie, /lb_remember=0/);
+    }
+  );
+});

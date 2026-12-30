@@ -1,9 +1,12 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   ArrowLeft,
   CheckCircle2,
   Eye,
   EyeOff,
+  Globe,
+  Loader2,
   Lock,
   MailCheck,
   Moon,
@@ -21,16 +24,20 @@ import {
   getPendingSignupPasswordForEmail,
   isProviderConfigured,
   login,
+  loginWithGoogle,
   publicSignup,
   resendVerificationOtp,
   setPendingSignupCredentials,
+  stripVerboseSupabaseMetadata,
   verifyEmailOtp,
 } from '../api/client';
+import { getTranslator } from '../i18n/translations';
 import type { AppConfig, CloudProviderId, Language, ThemeId, UserSession } from '../types/logbook';
 import {
   CLOUD_PROVIDER_IDS,
   getMissingConfigMessage,
   getProviderDisplayName,
+  isUnsupportedGoogleHttpOrigin,
 } from '../utils/cloudProvider';
 import { MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH } from '../utils/logFormatters';
 import { BrandLogo } from './BrandLogo';
@@ -44,8 +51,93 @@ interface NoticeState {
   message: string;
 }
 
+interface GoogleCredentialResponse {
+  credential?: string;
+}
+
+interface GoogleAccountsId {
+  initialize: (options: {
+    client_id: string;
+    callback: (response: GoogleCredentialResponse) => void;
+    auto_select?: boolean;
+    cancel_on_tap_outside?: boolean;
+    ux_mode?: 'popup' | 'redirect';
+  }) => void;
+  renderButton: (
+    parent: HTMLElement,
+    options: {
+      theme?: 'outline' | 'filled_blue' | 'filled_black';
+      size?: 'large' | 'medium' | 'small';
+      text?: 'signin_with' | 'signup_with' | 'continue_with' | 'signin';
+      shape?: 'rectangular' | 'pill' | 'circle' | 'square';
+      width?: number;
+      locale?: string;
+    }
+  ) => void;
+}
+
+declare global {
+  interface Window {
+    google?: {
+      accounts?: {
+        id?: GoogleAccountsId;
+      };
+    };
+  }
+}
+
+const GOOGLE_GSI_SCRIPT_URL = 'https://accounts.google.com/gsi/client';
 const USERNAME_PATTERN = /^[a-z0-9][a-z0-9._-]{1,63}$/;
 const RESEND_COOLDOWN_SECONDS = 60;
+
+let googleGsiLoadPromise: Promise<void> | null = null;
+
+function loadGoogleGsiScript(): Promise<void> {
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return Promise.reject(new Error('Browser environment required'));
+  }
+  if (window.google?.accounts?.id) {
+    return Promise.resolve();
+  }
+  if (googleGsiLoadPromise) {
+    return googleGsiLoadPromise;
+  }
+
+  googleGsiLoadPromise = new Promise<void>((resolve, reject) => {
+    const existing = document.querySelector<HTMLScriptElement>(
+      `script[src="${GOOGLE_GSI_SCRIPT_URL}"]`
+    );
+    if (existing) {
+      if (window.google?.accounts?.id) {
+        resolve();
+        return;
+      }
+      existing.addEventListener('load', () => resolve(), { once: true });
+      existing.addEventListener(
+        'error',
+        () => {
+          googleGsiLoadPromise = null;
+          reject(new Error('Failed to load Google Sign-In script'));
+        },
+        { once: true }
+      );
+      return;
+    }
+
+    const script = document.createElement('script');
+    script.src = GOOGLE_GSI_SCRIPT_URL;
+    script.async = true;
+    script.defer = true;
+    script.onload = () => resolve();
+    script.onerror = () => {
+      googleGsiLoadPromise = null;
+      reject(new Error('Failed to load Google Sign-In script'));
+    };
+    document.head.appendChild(script);
+  });
+
+  return googleGsiLoadPromise;
+}
 
 function pathToAuthView(pathname?: string): AuthView {
   if (pathname === '/signup') return 'signup';
@@ -82,24 +174,63 @@ interface AuthScreenProps {
   onChangeTheme: (theme: ThemeId) => void;
   onChangeLang: (lang: Language) => void;
   onAuthenticated: (user: UserSession) => void;
+  sessionExpiredMessage?: string | null;
+  onClearSessionExpiredMessage?: () => void;
 }
 
 export const AuthScreen: React.FC<AuthScreenProps> = ({
   theme,
+  lang,
   provider,
   onChangeProvider,
   initialPath,
   onNavigate,
   onChangeTheme,
+  onChangeLang,
   onAuthenticated,
+  sessionExpiredMessage,
+  onClearSessionExpiredMessage,
 }) => {
+  const t = useMemo(() => getTranslator(lang), [lang]);
   const [view, setView] = useState<AuthView>(() => pathToAuthView(initialPath));
   const [config, setConfig] = useState<AppConfig | null>(null);
 
   // Login fields
   const [loginIdentifier, setLoginIdentifier] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
+  const [rememberMe, setRememberMe] = useState(true);
   const [showLoginPassword, setShowLoginPassword] = useState(false);
+
+  // Google Sign-In state
+  const googleButtonRef = useRef<HTMLDivElement>(null);
+  const [googleLoading, setGoogleLoading] = useState(false);
+  const [googleError, setGoogleError] = useState<string | null>(null);
+  const [googleScriptReady, setGoogleScriptReady] = useState(
+    () => typeof window !== 'undefined' && Boolean(window.google?.accounts?.id)
+  );
+  const unsupportedGoogleOrigin = useMemo(() => isUnsupportedGoogleHttpOrigin(), []);
+  const googleWebClientId = (config?.googleWebClientId || '').trim();
+  const rememberMeRef = useRef(rememberMe);
+  const providerRef = useRef(provider);
+  const onAuthenticatedRef = useRef(onAuthenticated);
+  const onClearSessionExpiredRef = useRef(onClearSessionExpiredMessage);
+  const tRef = useRef(t);
+
+  useEffect(() => {
+    rememberMeRef.current = rememberMe;
+  }, [rememberMe]);
+  useEffect(() => {
+    providerRef.current = provider;
+  }, [provider]);
+  useEffect(() => {
+    onAuthenticatedRef.current = onAuthenticated;
+  }, [onAuthenticated]);
+  useEffect(() => {
+    onClearSessionExpiredRef.current = onClearSessionExpiredMessage;
+  }, [onClearSessionExpiredMessage]);
+  useEffect(() => {
+    tRef.current = t;
+  }, [t]);
 
   // Signup fields
   const [signupEmail, setSignupEmail] = useState('');
@@ -137,6 +268,111 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       .then(setConfig)
       .catch(() => {});
   }, []);
+
+  const handleGoogleCredential = useCallback(async (response: GoogleCredentialResponse) => {
+    const idToken = typeof response?.credential === 'string' ? response.credential.trim() : '';
+    if (!idToken) {
+      setGoogleError(tRef.current('googleSignInFailed'));
+      return;
+    }
+
+    setGoogleError(null);
+    setNotice(null);
+    setSchemaMissing(false);
+    onClearSessionExpiredRef.current?.();
+
+    const activeProvider = providerRef.current;
+    const activeConfig = await fetchConfig().catch(() => null);
+    if (!activeConfig || !isProviderConfigured(activeConfig, activeProvider)) {
+      setGoogleError(getMissingConfigMessage(activeProvider));
+      return;
+    }
+
+    setGoogleLoading(true);
+    try {
+      const res = await loginWithGoogle(
+        { idToken, rememberMe: rememberMeRef.current },
+        activeProvider
+      );
+      clearPendingSignupCredentials();
+      setLoginPassword('');
+      onAuthenticatedRef.current(res.user);
+    } catch (err) {
+      const rawMsg =
+        err instanceof Error ? err.message : tRef.current('googleSignInFailed');
+      setGoogleError(
+        stripVerboseSupabaseMetadata(rawMsg) || tRef.current('googleSignInFailed')
+      );
+    } finally {
+      setGoogleLoading(false);
+    }
+  }, []);
+
+  const mountGoogleButton = useCallback(() => {
+    const container = googleButtonRef.current;
+    if (!container || view !== 'login' || unsupportedGoogleOrigin || !googleWebClientId) {
+      return;
+    }
+    const gsi = window.google?.accounts?.id;
+    if (!gsi) {
+      return;
+    }
+
+    container.replaceChildren();
+    const width = Math.max(220, Math.min(362, Math.floor(container.clientWidth || 362)));
+
+    gsi.initialize({
+      client_id: googleWebClientId,
+      callback: handleGoogleCredential,
+      auto_select: false,
+      cancel_on_tap_outside: true,
+      ux_mode: 'popup',
+    });
+
+    gsi.renderButton(container, {
+      theme: theme === 'light' ? 'outline' : 'filled_black',
+      size: 'large',
+      text: 'continue_with',
+      shape: 'rectangular',
+      width,
+      locale: lang,
+    });
+  }, [googleWebClientId, handleGoogleCredential, lang, theme, unsupportedGoogleOrigin, view]);
+
+  // Load Google Identity Services script only when needed on a supported origin
+  useEffect(() => {
+    if (view !== 'login' || unsupportedGoogleOrigin || !googleWebClientId) {
+      return;
+    }
+    if (window.google?.accounts?.id) {
+      setGoogleScriptReady(true);
+      return;
+    }
+    let cancelled = false;
+    loadGoogleGsiScript()
+      .then(() => {
+        if (!cancelled) {
+          setGoogleScriptReady(true);
+          setGoogleError(null);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setGoogleError(tRef.current('googleScriptLoadError'));
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [googleWebClientId, unsupportedGoogleOrigin, view]);
+
+  // Re-mount Google button whenever lang, theme, view, provider, or client ID changes
+  useEffect(() => {
+    if (!googleScriptReady || view !== 'login' || unsupportedGoogleOrigin || !googleWebClientId) {
+      return;
+    }
+    mountGoogleButton();
+  }, [googleScriptReady, googleWebClientId, lang, mountGoogleButton, provider, theme, unsupportedGoogleOrigin, view]);
 
   // Ensure any transient signup password is cleared when leaving AuthScreen
   useEffect(() => {
@@ -188,6 +424,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       }
 
       setNotice(options.nextNotice ?? null);
+      setGoogleError(null);
+      onClearSessionExpiredMessage?.();
       setResendNotice(null);
       setSchemaMissing(false);
       setLoginPassword('');
@@ -215,7 +453,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       setView(nextView);
       onNavigate?.(authViewToPath(nextView));
     },
-    [onNavigate]
+    [onClearSessionExpiredMessage, onNavigate]
   );
 
   const handleProviderSwitch = useCallback(
@@ -223,6 +461,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       if (nextProvider === provider) return;
       clearPendingSignupCredentials();
       setNotice(null);
+      setGoogleError(null);
+      onClearSessionExpiredMessage?.();
       setResendNotice(null);
       setSchemaMissing(false);
       setLoginPassword('');
@@ -241,7 +481,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       resendTurnstileRef.current?.reset();
       onChangeProvider(nextProvider);
     },
-    [onChangeProvider, provider]
+    [onChangeProvider, onClearSessionExpiredMessage, provider]
   );
 
   const handleCopySql = async () => {
@@ -284,8 +524,14 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     }
 
     setSubmitting(true);
+    setGoogleError(null);
+    onClearSessionExpiredMessage?.();
     try {
-      const res = await login({ username: trimmedIdentifier, password: loginPassword });
+      const res = await login({
+        username: trimmedIdentifier,
+        password: loginPassword,
+        rememberMe,
+      });
       clearPendingSignupCredentials();
       setLoginPassword('');
       onAuthenticated(res.user);
@@ -475,7 +721,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       const pendingPassword = getPendingSignupPasswordForEmail(normalizedEmail, provider);
       if (pendingPassword) {
         try {
-          const authRes = await login({ username: normalizedEmail, password: pendingPassword });
+          const authRes = await login({
+            username: normalizedEmail,
+            password: pendingPassword,
+            rememberMe,
+          });
           onAuthenticated(authRes.user);
           return;
         } catch {
@@ -576,15 +826,27 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
           <span className="text-lg font-semibold tracking-tight">Logbook</span>
         </div>
 
-        <button
-          type="button"
-          onClick={() => onChangeTheme(theme === 'light' ? 'dark' : 'light')}
-          aria-label="Toggle color theme"
-          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--border-strong)] transition-colors whitespace-nowrap"
-        >
-          {theme === 'light' ? <Moon className="w-3.5 h-3.5" /> : <Sun className="w-3.5 h-3.5" />}
-          <span>{theme === 'light' ? 'Dark' : 'Light'}</span>
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => onChangeLang(lang === 'en' ? 'fa' : 'en')}
+            aria-label={t('langSwitchLabel')}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--border-strong)] transition-colors whitespace-nowrap"
+          >
+            <Globe className="w-3.5 h-3.5" />
+            <span>{lang === 'en' ? 'FA' : 'EN'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onChangeTheme(theme === 'light' ? 'dark' : 'light')}
+            aria-label="Toggle color theme"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--border-strong)] transition-colors whitespace-nowrap"
+          >
+            {theme === 'light' ? <Moon className="w-3.5 h-3.5" /> : <Sun className="w-3.5 h-3.5" />}
+            <span>{theme === 'light' ? t('themeDark') : t('themeLight')}</span>
+          </button>
+        </div>
       </header>
 
       <main className="w-full max-w-[420px] mx-auto my-8">
@@ -628,22 +890,33 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
               </div>
 
               <form onSubmit={handleLoginSubmit} className="space-y-4">
+                {sessionExpiredMessage && !notice && (
+                  <div
+                    role="alert"
+                    className="px-3.5 py-2.5 rounded-lg text-xs font-medium border flex items-start gap-2 bg-amber-500/10 border-amber-500/30 text-amber-300"
+                  >
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span className="break-words">{sessionExpiredMessage}</span>
+                  </div>
+                )}
+
                 <div>
                   <label
                     htmlFor="auth-username"
                     className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5"
                   >
-                    Username or Email
+                    {t('username')}
                   </label>
                   <input
                     id="auth-username"
+                    name="username"
                     type="text"
                     dir="ltr"
                     autoComplete="username"
                     maxLength={254}
                     value={loginIdentifier}
                     onChange={(e) => setLoginIdentifier(e.target.value)}
-                    placeholder="username or you@example.com"
+                    placeholder={t('usernamePlaceholder')}
                     className="w-full px-3.5 py-2.5 text-sm rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)]"
                     required
                   />
@@ -654,30 +927,52 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     htmlFor="auth-password"
                     className="block text-xs font-medium text-[var(--text-secondary)] mb-1.5"
                   >
-                    Password
+                    {t('password')}
                   </label>
                   <div className="relative">
                     <input
                       id="auth-password"
+                      name="password"
                       type={showLoginPassword ? 'text' : 'password'}
                       dir="ltr"
                       autoComplete="current-password"
                       maxLength={MAX_PASSWORD_LENGTH}
                       value={loginPassword}
                       onChange={(e) => setLoginPassword(e.target.value)}
-                      placeholder="Enter your password"
+                      placeholder={t('passwordPlaceholder')}
                       className="w-full px-3.5 py-2.5 pe-10 text-sm rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:border-[var(--accent)]"
                       required
                     />
                     <button
                       type="button"
                       onClick={() => setShowLoginPassword((v) => !v)}
-                      aria-label={showLoginPassword ? 'Hide password' : 'Show password'}
+                      aria-label={showLoginPassword ? t('hidePassword') : t('showPassword')}
                       className="absolute end-2.5 top-1/2 -translate-y-1/2 p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                     >
                       {showLoginPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                     </button>
                   </div>
+                </div>
+
+                <div className="space-y-1">
+                  <label
+                    htmlFor="auth-remember-me"
+                    className="inline-flex items-center gap-2 text-xs text-[var(--text-secondary)] cursor-pointer select-none"
+                  >
+                    <input
+                      id="auth-remember-me"
+                      type="checkbox"
+                      checked={rememberMe}
+                      onChange={(e) => setRememberMe(e.target.checked)}
+                      className="h-3.5 w-3.5 rounded border-[var(--border-strong)] accent-[var(--accent)]"
+                    />
+                    <span>{t('rememberMe')}</span>
+                  </label>
+                  {config && !config.bffEnabled && (
+                    <p className="text-[11px] text-[var(--text-muted)]">
+                      {t('rememberMeStaticHint')}
+                    </p>
+                  )}
                 </div>
 
                 {notice && (
@@ -692,7 +987,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                         onClick={handleCopySql}
                         className="inline-block px-2.5 py-1 rounded bg-[var(--bg-surface)] border border-[var(--border-strong)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
                       >
-                        {copiedSql ? 'Copied' : 'Copy SQL Schema'}
+                        {copiedSql ? t('copied') : t('copySqlSchema')}
                       </button>
                     )}
                   </div>
@@ -700,13 +995,60 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
                 <button
                   type="submit"
-                  disabled={submitting}
+                  disabled={submitting || googleLoading}
                   className="w-full py-2.5 px-4 rounded-lg text-sm font-medium text-white bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-50 transition-colors flex items-center justify-center gap-2"
                 >
                   <Lock className="w-4 h-4" />
-                  <span>{submitting ? 'Please wait...' : 'Sign In'}</span>
+                  <span>{submitting ? t('pleaseWait') : t('signIn')}</span>
                 </button>
               </form>
+
+              <div className="mt-4 space-y-3">
+                <div className="flex items-center gap-3 text-[11px] text-[var(--text-muted)]">
+                  <div className="h-px flex-1 bg-[var(--border-hairline)]" />
+                  <span>{t('orDivider')}</span>
+                  <div className="h-px flex-1 bg-[var(--border-hairline)]" />
+                </div>
+
+                {unsupportedGoogleOrigin ? (
+                  <div
+                    role="note"
+                    className="px-3.5 py-2.5 rounded-lg text-xs border bg-amber-500/10 border-amber-500/30 text-amber-300 flex items-start gap-2"
+                  >
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>{t('googleLanHttpHint')}</span>
+                  </div>
+                ) : !googleWebClientId ? (
+                  <p className="text-center text-[11px] text-[var(--text-muted)]">
+                    {t('googleNotConfiguredHint')}
+                  </p>
+                ) : (
+                  <div className="space-y-2">
+                    <div
+                      ref={googleButtonRef}
+                      aria-busy={googleLoading}
+                      className={`flex justify-center min-h-[42px] ${
+                        googleLoading || submitting ? 'opacity-60 pointer-events-none' : ''
+                      }`}
+                    />
+                    {googleLoading && (
+                      <p className="flex items-center justify-center gap-1.5 text-xs text-[var(--text-secondary)]">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>{t('googleSignInLoading')}</span>
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                {googleError && (
+                  <div
+                    role="alert"
+                    className="px-3.5 py-2.5 rounded-lg text-xs font-medium border bg-red-500/10 border-red-500/30 text-red-400"
+                  >
+                    {googleError}
+                  </div>
+                )}
+              </div>
 
               <div className="mt-5 pt-4 border-t border-[var(--border-hairline)] space-y-2.5 text-center text-xs text-[var(--text-secondary)]">
                 <p>

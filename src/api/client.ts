@@ -99,9 +99,28 @@ const inMemoryStaticTokens: Record<CloudProviderId, string | null> = {
   arianet: readStoredStaticToken('arianet'),
 };
 
-function setStaticToken(token: string | null, provider: CloudProviderId = activeCloudProvider): void {
+const sessionEpoch: Record<CloudProviderId, number> = {
+  supabase: 0,
+  arianet: 0,
+};
+
+function bumpSessionEpoch(provider: CloudProviderId): number {
   const normalized = normalizeCloudProvider(provider);
+  sessionEpoch[normalized] += 1;
+  return sessionEpoch[normalized];
+}
+
+function setStaticToken(
+  token: string | null,
+  provider: CloudProviderId = activeCloudProvider,
+  options: { bumpEpoch?: boolean } = { bumpEpoch: true }
+): void {
+  const normalized = normalizeCloudProvider(provider);
+  const previous = inMemoryStaticTokens[normalized];
   inMemoryStaticTokens[normalized] = token;
+  if (options.bumpEpoch !== false && previous !== token) {
+    bumpSessionEpoch(normalized);
+  }
   try {
     if (typeof window !== 'undefined' && window.sessionStorage) {
       const key = getStaticSessionStorageKey(normalized);
@@ -124,7 +143,7 @@ function getStaticToken(provider: CloudProviderId = activeCloudProvider): string
   return inMemoryStaticTokens[normalized];
 }
 
-let unauthorizedHandler: (() => void) | null = null;
+let unauthorizedHandler: ((reason?: string) => void) | null = null;
 let passwordChangeRequiredHandler: (() => void) | null = null;
 
 let cachedConfig: AppConfig | null = null;
@@ -223,6 +242,10 @@ export function resetApiClientForTests(options: { config?: AppConfig | null; pro
   cachedConfig = options.config ?? null;
   inMemoryStaticTokens.supabase = null;
   inMemoryStaticTokens.arianet = null;
+  sessionEpoch.supabase = 0;
+  sessionEpoch.arianet = 0;
+  unauthorizedHandler = null;
+  passwordChangeRequiredHandler = null;
   activeCloudProvider = normalizeCloudProvider(options.provider ?? DEFAULT_CLOUD_PROVIDER);
 }
 
@@ -250,11 +273,11 @@ export function subscribeAuthEvents(onSignedOut: (provider: CloudProviderId) => 
   return () => channel.removeEventListener('message', listener);
 }
 
-export function setUnauthorizedHandler(handler: () => void): void {
+export function setUnauthorizedHandler(handler: ((reason?: string) => void) | null): void {
   unauthorizedHandler = handler;
 }
 
-export function setPasswordChangeRequiredHandler(handler: () => void): void {
+export function setPasswordChangeRequiredHandler(handler: (() => void) | null): void {
   passwordChangeRequiredHandler = handler;
 }
 
@@ -294,6 +317,7 @@ function buildAppConfigFromValues(values: {
   arianetUrl: string;
   arianetAnonKey: string;
   turnstileSiteKey: string;
+  googleWebClientId?: string;
 }): AppConfig {
   const supabaseUrl = values.supabaseUrl.trim();
   const supabaseAnonKey = values.supabaseAnonKey.trim();
@@ -320,6 +344,7 @@ function buildAppConfigFromValues(values: {
       },
     },
     turnstileSiteKey: (values.turnstileSiteKey || DEFAULT_TURNSTILE_SITE_KEY).trim(),
+    googleWebClientId: (values.googleWebClientId || '').trim(),
   };
 }
 
@@ -332,6 +357,7 @@ function getBuildTimeConfig(): AppConfig {
     arianetUrl: env.VITE_ARIANET_URL || '',
     arianetAnonKey: env.VITE_ARIANET_ANON_KEY || '',
     turnstileSiteKey: env.VITE_TURNSTILE_SITE_KEY || DEFAULT_TURNSTILE_SITE_KEY,
+    googleWebClientId: env.VITE_GOOGLE_WEB_CLIENT_ID || '',
   });
 }
 
@@ -361,6 +387,7 @@ export async function fetchConfig(): Promise<AppConfig> {
         arianetUrl,
         arianetAnonKey,
         turnstileSiteKey: data.turnstileSiteKey || buildCfg.turnstileSiteKey || DEFAULT_TURNSTILE_SITE_KEY,
+        googleWebClientId: data.googleWebClientId || buildCfg.googleWebClientId || '',
       });
       return cachedConfig;
     }
@@ -385,34 +412,88 @@ export async function fetchSupabaseSchema(): Promise<{ sql: string }> {
   return { sql: SUPABASE_SETUP_SQL };
 }
 
+export function stripVerboseSupabaseMetadata(raw: string): string {
+  return String(raw || '')
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !/^(URL|Headers|Code|Hint|Details)\s*:/i.test(line))
+    .join(' ')
+    .replace(/\s+(URL|Headers|Code|Hint|Details)\s*:\s.*$/i, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+interface UnauthorizedGuardOptions {
+  triggerUnauthorized?: boolean;
+  provider?: CloudProviderId;
+  failedToken?: string | null;
+  expectedEpoch?: number;
+  source?: string;
+}
+
+function handleSessionUnauthorizedIfNeeded(
+  provider: CloudProviderId,
+  detail: string,
+  options: UnauthorizedGuardOptions = {}
+): void {
+  const normalized = normalizeCloudProvider(provider);
+  const cleanDetail = stripVerboseSupabaseMetadata(detail) || 'Session expired or invalid.';
+
+  // Stale-token guard: ignore late UNAUTHORIZED responses for a token that is no longer active
+  if (options.failedToken !== undefined && options.failedToken !== getStaticToken(normalized)) {
+    return;
+  }
+
+  // Monotonic epoch guard: ignore late UNAUTHORIZED responses from before a newer login/rotation
+  if (options.expectedEpoch !== undefined && options.expectedEpoch !== sessionEpoch[normalized]) {
+    return;
+  }
+
+  if (options.failedToken !== undefined) {
+    setStaticToken(null, normalized);
+  }
+
+  if (options.triggerUnauthorized !== false && normalized === activeCloudProvider && unauthorizedHandler) {
+    const providerName = getProviderDisplayName(normalized);
+    const sourceLabel = options.source?.trim() || 'rpc';
+    unauthorizedHandler(`Session rejected by ${providerName} (${sourceLabel}): ${cleanDetail}`);
+  }
+}
+
 function mapRpcError(
   err: { message?: string; code?: string } | null,
-  options: { triggerUnauthorized?: boolean; provider?: CloudProviderId } = {}
+  options: UnauthorizedGuardOptions = {}
 ): never {
   const provider = normalizeCloudProvider(options.provider ?? activeCloudProvider);
   const providerName = getProviderDisplayName(provider);
-  const msg = err?.message || `${providerName} request failed`;
+  const rawMsg = err?.message || `${providerName} request failed`;
+  const msg = stripVerboseSupabaseMetadata(rawMsg) || `${providerName} request failed`;
   const code = err?.code || '';
 
-  if (msg.includes('RATE_LIMITED')) {
+  if (rawMsg.includes('RATE_LIMITED')) {
     const clean =
-      msg.replace(/^.*RATE_LIMITED:\s*/i, '').replace(/^.*RATE_LIMITED\s*/i, '').trim() ||
-      'Too many requests. Please try again later.';
+      stripVerboseSupabaseMetadata(
+        rawMsg.replace(/^.*RATE_LIMITED:\s*/i, '').replace(/^.*RATE_LIMITED\s*/i, '')
+      ) || 'Too many requests. Please try again later.';
     throw new ApiError(clean, 429, 'RATE_LIMITED');
   }
 
-  if (msg.includes('UNAUTHORIZED:')) {
-    const clean = msg.replace(/^.*UNAUTHORIZED:\s*/i, '').trim() || 'Session expired or invalid.';
-    setStaticToken(null, provider);
-    if (options.triggerUnauthorized && provider === activeCloudProvider && unauthorizedHandler) {
-      unauthorizedHandler();
-    }
+  if (rawMsg.includes('UNAUTHORIZED:')) {
+    const clean =
+      stripVerboseSupabaseMetadata(rawMsg.replace(/^.*UNAUTHORIZED:\s*/i, '')) ||
+      'Session expired or invalid.';
+    const failedToken =
+      options.failedToken !== undefined ? options.failedToken : getStaticToken(provider);
+    handleSessionUnauthorizedIfNeeded(provider, clean, {
+      ...options,
+      failedToken,
+    });
     throw new ApiError(clean, 401, 'UNAUTHORIZED');
   }
 
-  if (msg.includes('PASSWORD_CHANGE_REQUIRED:')) {
+  if (rawMsg.includes('PASSWORD_CHANGE_REQUIRED:')) {
     const clean =
-      msg.replace(/^.*PASSWORD_CHANGE_REQUIRED:\s*/i, '').trim() ||
+      stripVerboseSupabaseMetadata(rawMsg.replace(/^.*PASSWORD_CHANGE_REQUIRED:\s*/i, '')) ||
       'Password change is required before accessing this resource.';
     if (provider === activeCloudProvider && passwordChangeRequiredHandler) {
       passwordChangeRequiredHandler();
@@ -420,16 +501,16 @@ function mapRpcError(
     throw new ApiError(clean, 403, 'PASSWORD_CHANGE_REQUIRED');
   }
 
-  if (msg.includes('EMAIL_NOT_VERIFIED')) {
+  if (rawMsg.includes('EMAIL_NOT_VERIFIED')) {
     const clean =
-      msg.replace(/^.*EMAIL_NOT_VERIFIED:\s*/i, '').trim() ||
+      stripVerboseSupabaseMetadata(rawMsg.replace(/^.*EMAIL_NOT_VERIFIED:\s*/i, '')) ||
       'Please verify your email address before signing in.';
     throw new ApiError(clean, 403, 'EMAIL_NOT_VERIFIED');
   }
 
-  if (msg.includes('PUBLIC_SIGNUP_DISABLED:')) {
+  if (rawMsg.includes('PUBLIC_SIGNUP_DISABLED:')) {
     const clean =
-      msg.replace(/^.*PUBLIC_SIGNUP_DISABLED:\s*/i, '').trim() ||
+      stripVerboseSupabaseMetadata(rawMsg.replace(/^.*PUBLIC_SIGNUP_DISABLED:\s*/i, '')) ||
       'Public registration is disabled.';
     throw new ApiError(clean, 403, 'SIGNUP_DISABLED');
   }
@@ -439,10 +520,10 @@ function mapRpcError(
     code === 'PGRST205' ||
     code === '42P01' ||
     code === '42883' ||
-    msg.includes('Could not find the function') ||
-    msg.includes('Could not find the table') ||
-    msg.includes('does not exist') ||
-    (code === '23503' && (msg.includes('_user_id_fkey') || msg.includes('violates foreign key constraint')))
+    rawMsg.includes('Could not find the function') ||
+    rawMsg.includes('Could not find the table') ||
+    rawMsg.includes('does not exist') ||
+    (code === '23503' && (rawMsg.includes('_user_id_fkey') || rawMsg.includes('violates foreign key constraint')))
   ) {
     throw new ApiError(
       `${providerName} database schema is not initialized yet. Run supabase/schema.sql in your ${providerName} SQL Editor.`,
@@ -457,9 +538,18 @@ function mapRpcError(
 async function callStaticRpc<T>(
   fn: string,
   params: Record<string, unknown>,
-  options: { triggerUnauthorized?: boolean; provider?: CloudProviderId } = { triggerUnauthorized: true }
+  options: UnauthorizedGuardOptions = { triggerUnauthorized: true }
 ): Promise<T> {
   const provider = normalizeCloudProvider(options.provider ?? activeCloudProvider);
+  const epochAtStart = options.expectedEpoch ?? sessionEpoch[provider];
+  const tokenAtStart =
+    options.failedToken !== undefined
+      ? options.failedToken
+      : typeof params.p_token === 'string'
+        ? params.p_token
+        : undefined;
+  const source = options.source ?? fn;
+
   const cfg = await fetchConfig();
   const profile = getProviderProfile(cfg, provider);
   if (!profile.configured) {
@@ -510,7 +600,13 @@ async function callStaticRpc<T>(
         message: errObj?.message || errObj?.error || res.statusText,
         code: errObj?.code,
       },
-      { ...options, provider }
+      {
+        ...options,
+        provider,
+        expectedEpoch: epochAtStart,
+        failedToken: tokenAtStart,
+        source,
+      }
     );
   }
 
@@ -520,9 +616,11 @@ async function callStaticRpc<T>(
 async function callBff<T>(
   path: string,
   init: RequestInit = {},
-  options: { triggerUnauthorized?: boolean; provider?: CloudProviderId } = { triggerUnauthorized: true }
+  options: UnauthorizedGuardOptions = { triggerUnauthorized: true }
 ): Promise<T> {
   const provider = normalizeCloudProvider(options.provider ?? activeCloudProvider);
+  const epochAtStart = options.expectedEpoch ?? sessionEpoch[provider];
+  const source = options.source ?? path.split('?')[0];
   const headers = new Headers(init.headers);
   headers.set('X-Cloud-Provider', provider);
   if (init.method && init.method.toUpperCase() !== 'GET' && init.method.toUpperCase() !== 'HEAD') {
@@ -542,11 +640,13 @@ async function callBff<T>(
 
   if (!res.ok) {
     const code = data?.code;
-    const message = data?.error || res.statusText || 'Request failed';
+    const message = stripVerboseSupabaseMetadata(data?.error || res.statusText || 'Request failed') || 'Request failed';
     if (res.status === 401) {
-      if (options.triggerUnauthorized && provider === activeCloudProvider && unauthorizedHandler) {
-        unauthorizedHandler();
-      }
+      handleSessionUnauthorizedIfNeeded(provider, message, {
+        triggerUnauthorized: options.triggerUnauthorized,
+        expectedEpoch: epochAtStart,
+        source,
+      });
       throw new ApiError(message, 401, code || 'UNAUTHORIZED');
     }
     if (res.status === 403 && code === 'PASSWORD_CHANGE_REQUIRED') {
@@ -565,7 +665,9 @@ function requireStaticToken(provider: CloudProviderId = activeCloudProvider): st
   const normalized = normalizeCloudProvider(provider);
   const token = getStaticToken(normalized);
   if (!token) {
-    if (normalized === activeCloudProvider && unauthorizedHandler) unauthorizedHandler();
+    if (normalized === activeCloudProvider && unauthorizedHandler) {
+      unauthorizedHandler(`Session rejected by ${getProviderDisplayName(normalized)} (auth): Missing session token.`);
+    }
     throw new ApiError('Missing session token', 401, 'UNAUTHORIZED');
   }
   return token;
@@ -576,30 +678,108 @@ export async function login(
   payload: {
     username: string;
     password: string;
+    rememberMe?: boolean;
   },
   providerOverride?: CloudProviderId
 ): Promise<{ user: UserSession }> {
   const provider = normalizeCloudProvider(providerOverride ?? activeCloudProvider);
+  const rememberMe = payload.rememberMe !== false;
   const cfg = await fetchConfig();
   if (cfg.bffEnabled) {
     const res = await callBff<{ user: UserSession }>(
       '/api/auth/login',
       {
         method: 'POST',
-        body: JSON.stringify({ ...payload, provider }),
+        body: JSON.stringify({
+          username: payload.username,
+          password: payload.password,
+          rememberMe,
+          provider,
+        }),
       },
-      { triggerUnauthorized: false, provider }
+      { triggerUnauthorized: false, provider, source: 'lb_login' }
     );
+    bumpSessionEpoch(provider);
     return { user: normalizeUserSession(res.user, provider) };
   }
 
   const res = await callStaticRpc<{ token: string; user: UserSession }>(
     'lb_login',
     { p_username: payload.username, p_password: payload.password },
-    { triggerUnauthorized: false, provider }
+    { triggerUnauthorized: false, provider, source: 'lb_login' }
   );
   setStaticToken(res.token, provider);
+  bumpSessionEpoch(provider);
   return { user: normalizeUserSession(res.user, provider) };
+}
+
+export async function loginWithGoogle(
+  payload: {
+    idToken: string;
+    rememberMe?: boolean;
+  },
+  providerOverride?: CloudProviderId
+): Promise<{ user: UserSession }> {
+  const provider = normalizeCloudProvider(providerOverride ?? activeCloudProvider);
+  const idToken = payload.idToken.trim();
+  if (!idToken) {
+    throw new ApiError('Missing Google ID token.', 400, 'INVALID_GOOGLE_TOKEN');
+  }
+  const rememberMe = payload.rememberMe !== false;
+  const cfg = await fetchConfig();
+
+  if (cfg.bffEnabled) {
+    const res = await callBff<{ user: UserSession }>(
+      '/api/auth/login/google',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          id_token: idToken,
+          rememberMe,
+          provider,
+        }),
+      },
+      { triggerUnauthorized: false, provider, source: 'google_login' }
+    );
+    bumpSessionEpoch(provider);
+    return { user: normalizeUserSession(res.user, provider) };
+  }
+
+  const { status, ok, data } = await callPublicAuthEdgeFunction(
+    {
+      action: 'google_login',
+      id_token: idToken,
+    },
+    provider
+  );
+  const code = typeof data?.code === 'string' ? data.code : undefined;
+  const token = typeof data?.token === 'string' && data.token.trim() ? data.token.trim() : '';
+  const rawUser =
+    data?.user && typeof data.user === 'object'
+      ? (data.user as { id?: string; username?: string; must_change_password?: boolean })
+      : null;
+
+  if (!ok || !token || !rawUser?.id || !rawUser?.username) {
+    const rawMsg =
+      (typeof data?.message === 'string' && data.message.trim()) ||
+      (typeof data?.error === 'string' && data.error.trim()) ||
+      'Google sign-in failed.';
+    throw new ApiError(stripVerboseSupabaseMetadata(rawMsg) || 'Google sign-in failed.', status || 401, code);
+  }
+
+  setStaticToken(token, provider);
+  bumpSessionEpoch(provider);
+  return {
+    user: normalizeUserSession(
+      {
+        id: rawUser.id,
+        username: rawUser.username,
+        must_change_password: Boolean(rawUser.must_change_password),
+        provider,
+      },
+      provider
+    ),
+  };
 }
 
 export interface PublicSignupResult {
@@ -850,6 +1030,7 @@ export async function verifyEmailOtp(payload: {
 
 export async function restoreSession(providerOverride?: CloudProviderId): Promise<UserSession | null> {
   const provider = normalizeCloudProvider(providerOverride ?? activeCloudProvider);
+  const epochAtStart = sessionEpoch[provider];
   const cfg = await fetchConfig();
   const profile = getProviderProfile(cfg, provider);
   if (!profile.configured) return null;
@@ -859,25 +1040,37 @@ export async function restoreSession(providerOverride?: CloudProviderId): Promis
       const res = await callBff<{ user: UserSession }>(
         '/api/auth/me',
         {},
-        { triggerUnauthorized: false, provider }
+        { triggerUnauthorized: false, provider, expectedEpoch: epochAtStart, source: 'lb_me' }
       );
+      if (epochAtStart !== sessionEpoch[provider]) return null;
       return normalizeUserSession(res.user, provider);
     } catch {
       return null;
     }
   }
 
-  const staticToken = getStaticToken(provider);
-  if (!staticToken) return null;
+  const tokenAtStart = getStaticToken(provider);
+  if (!tokenAtStart) return null;
   try {
     const res = await callStaticRpc<UserSession>(
       'lb_me',
-      { p_token: staticToken },
-      { triggerUnauthorized: false, provider }
+      { p_token: tokenAtStart },
+      {
+        triggerUnauthorized: false,
+        provider,
+        failedToken: tokenAtStart,
+        expectedEpoch: epochAtStart,
+        source: 'lb_me',
+      }
     );
+    if (epochAtStart !== sessionEpoch[provider] || tokenAtStart !== getStaticToken(provider)) {
+      return null;
+    }
     return normalizeUserSession(res, provider);
   } catch {
-    setStaticToken(null, provider);
+    if (epochAtStart === sessionEpoch[provider] && tokenAtStart === getStaticToken(provider)) {
+      setStaticToken(null, provider);
+    }
     return null;
   }
 }
@@ -885,6 +1078,7 @@ export async function restoreSession(providerOverride?: CloudProviderId): Promis
 export async function logout(providerOverride?: CloudProviderId): Promise<void> {
   const provider = normalizeCloudProvider(providerOverride ?? activeCloudProvider);
   clearPendingSignupCredentials();
+  bumpSessionEpoch(provider);
   const cfg = await fetchConfig();
   getAuthBroadcast()?.postMessage({ type: 'logout', provider });
 
@@ -893,7 +1087,7 @@ export async function logout(providerOverride?: CloudProviderId): Promise<void> 
       await callBff<{ ok: boolean }>(
         '/api/auth/logout',
         { method: 'POST' },
-        { triggerUnauthorized: false, provider }
+        { triggerUnauthorized: false, provider, source: 'lb_logout' }
       );
     } catch {
       // ignore errors during sign out
@@ -908,7 +1102,7 @@ export async function logout(providerOverride?: CloudProviderId): Promise<void> 
     await callStaticRpc<boolean>(
       'lb_logout',
       { p_token: token },
-      { triggerUnauthorized: false, provider }
+      { triggerUnauthorized: false, provider, failedToken: token, source: 'lb_logout' }
     );
   } catch {
     // ignore errors during sign out
@@ -919,29 +1113,48 @@ export async function changePassword(
   currentPassword: string,
   newPassword: string
 ): Promise<{ ok: boolean; user?: UserSession }> {
+  const provider = activeCloudProvider;
+  const epochAtStart = sessionEpoch[provider];
   const cfg = await fetchConfig();
   if (cfg.bffEnabled) {
-    const res = await callBff<{ ok: boolean; user?: UserSession }>('/api/auth/change-password', {
-      method: 'POST',
-      body: JSON.stringify({ currentPassword, newPassword }),
-    });
+    const res = await callBff<{ ok: boolean; user?: UserSession }>(
+      '/api/auth/change-password',
+      {
+        method: 'POST',
+        body: JSON.stringify({ currentPassword, newPassword }),
+      },
+      { triggerUnauthorized: true, provider, expectedEpoch: epochAtStart, source: 'lb_change_password' }
+    );
+    bumpSessionEpoch(provider);
     return {
       ok: Boolean(res.ok),
-      ...(res.user ? { user: normalizeUserSession(res.user) } : {}),
+      ...(res.user ? { user: normalizeUserSession(res.user, provider) } : {}),
     };
   }
 
-  const res = await callStaticRpc<{ ok: boolean; token?: string; user?: UserSession }>('lb_change_password', {
-    p_token: requireStaticToken(),
-    p_current_password: currentPassword,
-    p_new_password: newPassword,
-  });
+  const token = requireStaticToken(provider);
+  const res = await callStaticRpc<{ ok: boolean; token?: string; user?: UserSession }>(
+    'lb_change_password',
+    {
+      p_token: token,
+      p_current_password: currentPassword,
+      p_new_password: newPassword,
+    },
+    {
+      triggerUnauthorized: true,
+      provider,
+      failedToken: token,
+      expectedEpoch: epochAtStart,
+      source: 'lb_change_password',
+    }
+  );
   if (res?.token) {
-    setStaticToken(res.token);
+    setStaticToken(res.token, provider);
+    bumpSessionEpoch(provider);
   }
   return {
     ok: true,
-    ...(res?.user ? { user: normalizeUserSession(res.user) } : {}),
+    ...(res?.user ? { user: normalizeUserSession(res.user, provider) } : {}),
   };
 }
 
@@ -970,6 +1183,8 @@ function hasActiveLogFilters(filters: LogFilters): boolean {
 }
 
 export async function fetchWorkspace(query: WorkspaceQuery): Promise<WorkspaceSnapshot> {
+  const provider = activeCloudProvider;
+  const epochAtStart = sessionEpoch[provider];
   const cfg = await fetchConfig();
   if (cfg.bffEnabled) {
     const params = new URLSearchParams({
@@ -982,26 +1197,45 @@ export async function fetchWorkspace(query: WorkspaceQuery): Promise<WorkspaceSn
       dateFrom: query.dateFrom,
       pinnedOnly: String(query.pinnedOnly),
     });
-    return callBff<WorkspaceSnapshot>(`/api/workspace?${params.toString()}`);
+    return callBff<WorkspaceSnapshot>(
+      `/api/workspace?${params.toString()}`,
+      {},
+      { triggerUnauthorized: true, provider, expectedEpoch: epochAtStart, source: 'lb_get_workspace' }
+    );
   }
 
-  const token = requireStaticToken();
+  const token = requireStaticToken(provider);
   const page = Math.max(1, Math.trunc(query.page) || 1);
   const pageSize = Math.max(1, Math.min(500, Math.trunc(query.pageSize) || 20));
+  const rpcOpts: UnauthorizedGuardOptions = {
+    triggerUnauthorized: true,
+    provider,
+    failedToken: token,
+    expectedEpoch: epochAtStart,
+    source: 'lb_get_workspace',
+  };
 
   if (!hasActiveLogFilters(query)) {
-    return callStaticRpc<WorkspaceSnapshot>('lb_get_workspace', {
-      p_token: token,
-      p_page: page,
-      p_page_size: pageSize,
-    });
+    return callStaticRpc<WorkspaceSnapshot>(
+      'lb_get_workspace',
+      {
+        p_token: token,
+        p_page: page,
+        p_page_size: pageSize,
+      },
+      rpcOpts
+    );
   }
 
-  const first = await callStaticRpc<WorkspaceSnapshot>('lb_get_workspace', {
-    p_token: token,
-    p_page: 1,
-    p_page_size: WORKSPACE_FILTER_PAGE_SIZE,
-  });
+  const first = await callStaticRpc<WorkspaceSnapshot>(
+    'lb_get_workspace',
+    {
+      p_token: token,
+      p_page: 1,
+      p_page_size: WORKSPACE_FILTER_PAGE_SIZE,
+    },
+    rpcOpts
+  );
 
   const collectedLogs: LogEntry[] = Array.isArray(first.logs) ? [...first.logs] : [];
   const totalAvailable = typeof first.total_count === 'number' ? first.total_count : collectedLogs.length;
@@ -1013,11 +1247,15 @@ export async function fetchWorkspace(query: WorkspaceQuery): Promise<WorkspaceSn
     lastBatchLength >= WORKSPACE_FILTER_PAGE_SIZE &&
     nextPage <= MAX_WORKSPACE_FILTER_PAGES
   ) {
-    const nextSnapshot = await callStaticRpc<WorkspaceSnapshot>('lb_get_workspace', {
-      p_token: token,
-      p_page: nextPage,
-      p_page_size: WORKSPACE_FILTER_PAGE_SIZE,
-    });
+    const nextSnapshot = await callStaticRpc<WorkspaceSnapshot>(
+      'lb_get_workspace',
+      {
+        p_token: token,
+        p_page: nextPage,
+        p_page_size: WORKSPACE_FILTER_PAGE_SIZE,
+      },
+      rpcOpts
+    );
     const batch = Array.isArray(nextSnapshot.logs) ? nextSnapshot.logs : [];
     lastBatchLength = batch.length;
     if (batch.length === 0) break;
@@ -1040,14 +1278,31 @@ export async function fetchWorkspace(query: WorkspaceQuery): Promise<WorkspaceSn
 
 /* ---------------- API Tokens & Webhook ---------------- */
 export async function listApiTokens(): Promise<ApiTokenRecord[]> {
+  const provider = activeCloudProvider;
+  const epochAtStart = sessionEpoch[provider];
   const cfg = await fetchConfig();
   if (cfg.bffEnabled) {
-    const res = await callBff<{ tokens: ApiTokenRecord[] }>('/api/tokens');
+    const res = await callBff<{ tokens: ApiTokenRecord[] }>(
+      '/api/tokens',
+      {},
+      { triggerUnauthorized: true, provider, expectedEpoch: epochAtStart, source: 'lb_list_api_tokens' }
+    );
     return res.tokens || [];
   }
-  return callStaticRpc<ApiTokenRecord[]>('lb_list_api_tokens', {
-    p_token: requireStaticToken(),
-  });
+  const token = requireStaticToken(provider);
+  return callStaticRpc<ApiTokenRecord[]>(
+    'lb_list_api_tokens',
+    {
+      p_token: token,
+    },
+    {
+      triggerUnauthorized: true,
+      provider,
+      failedToken: token,
+      expectedEpoch: epochAtStart,
+      source: 'lb_list_api_tokens',
+    }
+  );
 }
 
 export async function createApiToken(name: string): Promise<CreatedApiToken> {

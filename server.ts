@@ -8,6 +8,7 @@ import {
   csrfProtectionMiddleware,
   getClientIp,
   getRateLimitConfig,
+  getRememberPreferenceCookie,
   getSessionCookie,
   isOriginAllowed,
   isPlainObject,
@@ -32,6 +33,7 @@ import {
 } from './server/security';
 import {
   BffError,
+  callPublicAuthAction,
   callSupabaseRpc,
   getProviderServerConfig,
   getSupabaseServerConfig,
@@ -46,6 +48,7 @@ dotenv.config({ path: '.env.local', override: true });
 
 export interface CreateAppOptions {
   rpcCaller?: typeof callSupabaseRpc;
+  publicAuthCaller?: typeof callPublicAuthAction;
   rateLimiter?: RateLimitStore;
   trustProxy?: string;
 }
@@ -91,6 +94,7 @@ function requireSessionFromCookie(req: Request): { token: string; provider: Clou
 
 export function createApiRouter(options: CreateAppOptions = {}): express.Router {
   const rpc = options.rpcCaller || callSupabaseRpc;
+  const publicAuth = options.publicAuthCaller || callPublicAuthAction;
   const limiter: RateLimitStore = options.rateLimiter || new SlidingWindowRateLimiter();
   const router = express.Router();
 
@@ -162,6 +166,11 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
       process.env.TURNSTILE_SITE_KEY ||
       '0x4AAAAAAG0QV4EkASUoHG5K'
     ).trim();
+    const googleWebClientId = (
+      process.env.GOOGLE_WEB_CLIENT_ID ||
+      process.env.VITE_GOOGLE_WEB_CLIENT_ID ||
+      ''
+    ).trim();
     res.json({
       bffEnabled: true,
       supabaseUrl: supabaseCfg.url,
@@ -180,6 +189,7 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
         },
       },
       turnstileSiteKey,
+      googleWebClientId,
     });
   });
 
@@ -214,6 +224,11 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
         throw new BffError('Invalid username or password.', 400, 'VALIDATION_ERROR');
       }
 
+      const parsedRemember = parseStrictBoolean(body.rememberMe, true);
+      if (!parsedRemember.ok) {
+        throw new BffError('rememberMe field must be a boolean.', 400, 'VALIDATION_ERROR');
+      }
+
       const result = await rpc<{
         token: string;
         user: { id: string; username: string; must_change_password?: boolean };
@@ -226,7 +241,62 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
         { provider }
       );
 
-      setSessionCookie(res, req, result.token, provider);
+      setSessionCookie(res, req, result.token, provider, { rememberMe: parsedRemember.value });
+      res.json({
+        user: {
+          id: result.user.id,
+          username: result.user.username,
+          must_change_password: Boolean(result.user.must_change_password),
+          provider,
+        },
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/auth/login/google', requireJsonContentType, async (req, res, next) => {
+    try {
+      const limits = getRateLimitConfig();
+      const ip = getClientIp(req);
+      const body = requireBodyObject(req);
+      const provider = getRequestProvider(req);
+
+      if (!(await enforceLimit(res, 'login_ip', ip, limits.loginIpMax, 15 * 60_000))) return;
+
+      const idToken = typeof body.id_token === 'string' ? body.id_token.trim() : '';
+      if (!idToken || idToken.length > 8192) {
+        throw new BffError('Missing or invalid Google ID token.', 400, 'INVALID_ID_TOKEN');
+      }
+
+      const parsedRemember = parseStrictBoolean(body.rememberMe, true);
+      if (!parsedRemember.ok) {
+        throw new BffError('rememberMe field must be a boolean.', 400, 'VALIDATION_ERROR');
+      }
+
+      const result = await publicAuth<{
+        ok?: boolean;
+        token?: string;
+        user?: { id: string; username: string; must_change_password?: boolean };
+        code?: string;
+        message?: string;
+      }>(
+        {
+          action: 'google_login',
+          id_token: idToken,
+        },
+        { provider }
+      );
+
+      if (!result?.ok || !result.token || !result.user) {
+        throw new BffError(
+          result?.message || 'Google sign-in failed.',
+          401,
+          result?.code || 'GOOGLE_LOGIN_FAILED'
+        );
+      }
+
+      setSessionCookie(res, req, result.token, provider, { rememberMe: parsedRemember.value });
       res.json({
         user: {
           id: result.user.id,
@@ -346,7 +416,8 @@ export function createApiRouter(options: CreateAppOptions = {}): express.Router 
       );
 
       if (result?.token) {
-        setSessionCookie(res, req, result.token, provider);
+        const rememberMe = getRememberPreferenceCookie(req, provider);
+        setSessionCookie(res, req, result.token, provider, { rememberMe });
       }
       res.json({
         ok: true,
@@ -1166,12 +1237,12 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
         directives: {
           defaultSrc: ["'self'"],
           scriptSrc: isProd
-            ? ["'self'", 'https://challenges.cloudflare.com']
-            : ["'self'", "'unsafe-inline'", 'https://challenges.cloudflare.com'],
-          frameSrc: ["'self'", 'https://challenges.cloudflare.com'],
-          styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
+            ? ["'self'", 'https://challenges.cloudflare.com', 'https://accounts.google.com']
+            : ["'self'", "'unsafe-inline'", 'https://challenges.cloudflare.com', 'https://accounts.google.com'],
+          frameSrc: ["'self'", 'https://challenges.cloudflare.com', 'https://accounts.google.com'],
+          styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com', 'https://accounts.google.com'],
           fontSrc: ["'self'", 'https://fonts.gstatic.com', 'data:'],
-          imgSrc: ["'self'", 'data:', 'blob:'],
+          imgSrc: ["'self'", 'data:', 'blob:', 'https://lh3.googleusercontent.com'],
           connectSrc: Array.from(
             new Set([
               "'self'",
@@ -1180,6 +1251,8 @@ export function createApp(options: CreateAppOptions = {}): express.Express {
               ...(arianetOrigin ? [arianetOrigin] : []),
               'https://*.baas.arianet.app',
               'https://challenges.cloudflare.com',
+              'https://accounts.google.com',
+              'https://oauth2.googleapis.com',
             ])
           ),
           objectSrc: ["'none'"],

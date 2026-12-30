@@ -21,6 +21,7 @@ import {
   importLogs,
   listApiTokens,
   login,
+  loginWithGoogle,
   logout,
   publicSignup,
   resendVerificationOtp,
@@ -29,6 +30,8 @@ import {
   sendWebhookLog,
   setActiveCloudProvider,
   setPendingSignupCredentials,
+  setUnauthorizedHandler,
+  stripVerboseSupabaseMetadata,
   togglePinLog,
   updateCategory,
   updateLog,
@@ -750,3 +753,114 @@ test('importLogs pre-creates missing tags with exported colors before calling lb
   }
 });
 
+test('stripVerboseSupabaseMetadata removes URL, Headers, Code, Hint, and Details lines', () => {
+  const verbose = [
+    'Invalid session token.',
+    'URL: https://proj.supabase.co/rest/v1/rpc/lb_me',
+    'Headers: {"apikey":"redacted"}',
+    'Code: PGRST301',
+    'Hint: Refresh your session',
+    'Details: JWT expired',
+  ].join('\n');
+  assert.equal(stripVerboseSupabaseMetadata(verbose), 'Invalid session token.');
+  assert.equal(
+    stripVerboseSupabaseMetadata('UNAUTHORIZED: Session expired. URL: https://x.example.com'),
+    'UNAUTHORIZED: Session expired.'
+  );
+});
+
+test('loginWithGoogle in static mode calls public-auth google_login and stores isolated token', async () => {
+  setActiveCloudProvider('arianet');
+  const mock = mockFetchSequence((call) => {
+    if (call.url.endsWith('/functions/v1/public-auth')) {
+      assert.equal(call.body.action, 'google_login');
+      assert.equal(call.body.id_token, 'id-token-abc');
+      return {
+        body: {
+          token: 'lbs_google_static_token',
+          user: { id: 'u-google-1', username: 'google.user', must_change_password: false },
+        },
+      };
+    }
+    return { status: 404, body: { message: `Unexpected ${call.url}` } };
+  });
+
+  try {
+    const res = await loginWithGoogle({ idToken: 'id-token-abc' }, 'arianet');
+    assert.equal(res.user.username, 'google.user');
+    assert.equal(res.user.provider, 'arianet');
+    assert.equal(getStoredStaticSessionTokenForTest('arianet'), 'lbs_google_static_token');
+    assert.equal(getStoredStaticSessionTokenForTest('supabase'), null);
+  } finally {
+    mock.restore();
+  }
+});
+
+test('stale UNAUTHORIZED response does not wipe a newer Google session or fire unauthorizedHandler', async () => {
+  setActiveCloudProvider('supabase');
+  sessionStorageMock.setItem('logbook_static_session_token_supabase', 'lbs_old_token');
+
+  let unauthorizedCalls = 0;
+  let lastReason: string | undefined;
+  setUnauthorizedHandler((reason) => {
+    unauthorizedCalls += 1;
+    lastReason = reason;
+  });
+
+  const origFetch = globalThis.fetch;
+  let rejectOldRequest!: () => void;
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.endsWith('/rest/v1/rpc/lb_me')) {
+      await new Promise<void>((resolve) => {
+        rejectOldRequest = resolve;
+      });
+      return new Response(JSON.stringify({ message: 'UNAUTHORIZED: Old token expired\nURL: https://secret' }), {
+        status: 401,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.endsWith('/functions/v1/public-auth')) {
+      const parsed = init?.body ? JSON.parse(String(init.body)) : {};
+      assert.equal(parsed.action, 'google_login');
+      return new Response(
+        JSON.stringify({
+          token: 'lbs_new_google_token',
+          user: { id: 'u-g2', username: 'fresh.google', must_change_password: false },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (url.endsWith('/rest/v1/rpc/lb_list_api_tokens')) {
+      return new Response(JSON.stringify({ message: 'UNAUTHORIZED: Revoked token\nHint: sign in' }), {
+        status: 401,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response('{}', { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    // Start slow restoreSession with old token
+    const slowRestore = restoreSession('supabase');
+    // User signs in with Google while old lb_me is still in flight
+    await loginWithGoogle({ idToken: 'fresh-google-token' }, 'supabase');
+    assert.equal(getStoredStaticSessionTokenForTest('supabase'), 'lbs_new_google_token');
+
+    // Now the stale lb_me finishes with 401 UNAUTHORIZED
+    rejectOldRequest();
+    const restored = await slowRestore;
+    assert.equal(restored, null);
+    assert.equal(getStoredStaticSessionTokenForTest('supabase'), 'lbs_new_google_token');
+    assert.equal(unauthorizedCalls, 0);
+
+    // An active request using the CURRENT token failing 401 SHOULD clear token and report clean reason
+    await assert.rejects(() => listApiTokens());
+    assert.equal(getStoredStaticSessionTokenForTest('supabase'), null);
+    assert.equal(unauthorizedCalls, 1);
+    assert.match(lastReason || '', /Session rejected by Supabase \(lb_list_api_tokens\): Revoked token/);
+    assert.doesNotMatch(lastReason || '', /Hint:/);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

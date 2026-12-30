@@ -116,6 +116,7 @@ export interface AppConfig {
   supabaseConfigured: boolean;
   providers: Record<CloudProviderId, CloudProfileConfig>;
   turnstileSiteKey: string;
+  googleWebClientId?: string;
 }
 
 export interface ApiTokenRecord {

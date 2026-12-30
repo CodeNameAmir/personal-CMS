@@ -119,25 +119,29 @@ export function mapSupabaseRpcError(
   const providerName = normalizeCloudProvider(provider) === 'arianet' ? 'Arianet' : 'Supabase';
 
   if (msg.includes('RATE_LIMITED:')) {
-    const clean = msg.replace(/^.*RATE_LIMITED:\s*/i, '').trim() || 'Too many requests. Please try again later.';
+    const clean =
+      stripVerboseSupabaseMetadata(msg.replace(/^.*RATE_LIMITED:\s*/i, '')) ||
+      'Too many requests. Please try again later.';
     return new BffError(clean, 429, 'RATE_LIMITED');
   }
 
   if (msg.includes('UNAUTHORIZED:')) {
-    const clean = msg.replace(/^.*UNAUTHORIZED:\s*/i, '').trim() || 'Session expired or invalid.';
+    const clean =
+      stripVerboseSupabaseMetadata(msg.replace(/^.*UNAUTHORIZED:\s*/i, '')) ||
+      'Session expired or invalid.';
     return new BffError(clean, 401, 'UNAUTHORIZED');
   }
 
   if (msg.includes('PASSWORD_CHANGE_REQUIRED:')) {
     const clean =
-      msg.replace(/^.*PASSWORD_CHANGE_REQUIRED:\s*/i, '').trim() ||
+      stripVerboseSupabaseMetadata(msg.replace(/^.*PASSWORD_CHANGE_REQUIRED:\s*/i, '')) ||
       'Password change is required before accessing this resource.';
     return new BffError(clean, 403, 'PASSWORD_CHANGE_REQUIRED');
   }
 
   if (msg.includes('EMAIL_NOT_VERIFIED')) {
     const clean =
-      msg.replace(/^.*EMAIL_NOT_VERIFIED:\s*/i, '').trim() ||
+      stripVerboseSupabaseMetadata(msg.replace(/^.*EMAIL_NOT_VERIFIED:\s*/i, '')) ||
       'Please verify your email address before signing in.';
     return new BffError(clean, 403, 'EMAIL_NOT_VERIFIED');
   }
@@ -232,6 +236,73 @@ export async function callSupabaseRpc<T>(
   if (!res.ok) {
     const errObj = data && typeof data === 'object' ? (data as { message?: string; code?: string }) : null;
     throw mapSupabaseRpcError(res.status, errObj, provider);
+  }
+
+  return data as T;
+}
+
+export function stripVerboseSupabaseMetadata(raw: string): string {
+  return raw
+    .replace(/\b(?:URL|Headers|Code|Hint|Details)\s*:\s*[^\n\r]*/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+export async function callPublicAuthAction<T>(
+  payload: Record<string, unknown>,
+  options: { provider?: CloudProviderId } = {}
+): Promise<T> {
+  const provider = normalizeCloudProvider(options.provider);
+  const cfg = getProviderServerConfig(provider);
+  if (!cfg.configured) {
+    if (provider === 'arianet') {
+      throw new BffError(
+        'Arianet environment variables (ARIANET_URL / ARIANET_ANON_KEY) are not configured yet.',
+        503,
+        'ARIANET_NOT_CONFIGURED'
+      );
+    }
+    throw new BffError(
+      'Supabase environment variables (SUPABASE_URL / SUPABASE_PUBLISHABLE_KEY) are not configured yet.',
+      503,
+      'SUPABASE_NOT_CONFIGURED'
+    );
+  }
+
+  const endpoint = `${cfg.url.replace(/\/+$/, '')}/functions/v1/public-auth`;
+  let res: Response;
+  try {
+    res = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        apikey: cfg.anonKey,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(15_000),
+    });
+  } catch {
+    throw new BffError('Unable to reach authentication service.', 502, 'UPSTREAM_UNREACHABLE');
+  }
+
+  const text = await res.text();
+  let data: unknown = null;
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = null;
+    }
+  }
+
+  if (!res.ok) {
+    const errObj =
+      data && typeof data === 'object'
+        ? (data as { message?: string; error?: string; code?: string })
+        : null;
+    const rawMessage = errObj?.message || errObj?.error || 'Authentication failed.';
+    const cleanMessage = stripVerboseSupabaseMetadata(rawMessage) || 'Authentication failed.';
+    throw new BffError(cleanMessage, res.status, errObj?.code || 'AUTH_FAILED');
   }
 
   return data as T;
