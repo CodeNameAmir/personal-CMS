@@ -173,6 +173,43 @@ CREATE TABLE IF NOT EXISTS public.lb_api_tokens (
 
 CREATE INDEX IF NOT EXISTS idx_lb_api_tokens_user_id ON public.lb_api_tokens(user_id);
 
+-- Recreate `public.lb_rate_limits` if upgrading from an older schema
+-- (e.g., columns `scope, key_hash, window_start, attempts`).
+-- Contains only ephemeral rate-limit buckets, no user data.
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1
+    FROM information_schema.tables
+    WHERE table_schema = 'public'
+      AND table_name = 'lb_rate_limits'
+  ) AND (
+    NOT EXISTS (
+      SELECT 1
+      FROM information_schema.columns
+      WHERE table_schema = 'public' AND table_name = 'lb_rate_limits' AND column_name = 'bucket_key'
+    )
+    OR NOT EXISTS (
+      SELECT 1
+      FROM information_schema.columns
+      WHERE table_schema = 'public' AND table_name = 'lb_rate_limits' AND column_name = 'attempt_count'
+    )
+    OR NOT EXISTS (
+      SELECT 1
+      FROM information_schema.columns
+      WHERE table_schema = 'public' AND table_name = 'lb_rate_limits' AND column_name = 'window_started_at'
+    )
+    OR NOT EXISTS (
+      SELECT 1
+      FROM information_schema.columns
+      WHERE table_schema = 'public' AND table_name = 'lb_rate_limits' AND column_name = 'blocked_until'
+    )
+  ) THEN
+    DROP TABLE public.lb_rate_limits;
+  END IF;
+END;
+$$;
+
 CREATE TABLE IF NOT EXISTS public.lb_rate_limits (
   bucket_key text PRIMARY KEY,
   attempt_count integer NOT NULL DEFAULT 1,
@@ -335,7 +372,9 @@ BEGIN
 END;
 $$;
 
--- Verify password against stored BCrypt hash ($2a$/$2b$/$2y$)
+-- Verify password against:
+--  1) legacy `v2:$2[aby]$...` (BCrypt over lowercase SHA-256 hex of the password)
+--  2) standard `$2[aby]$...` (direct BCrypt over the password)
 CREATE OR REPLACE FUNCTION public._lb_verify_password(p_plain text, p_hash text)
 RETURNS boolean
 LANGUAGE plpgsql
@@ -344,6 +383,7 @@ SET search_path = pg_catalog, public, extensions
 AS $$
 DECLARE
   v_trimmed text;
+  v_bcrypt text;
   v_norm text;
 BEGIN
   IF p_plain IS NULL OR p_hash IS NULL OR length(trim(p_hash)) = 0 THEN
@@ -351,6 +391,13 @@ BEGIN
   END IF;
 
   v_trimmed := trim(p_hash);
+
+  IF v_trimmed ~ '^v2:\$2[aby]\$' THEN
+    v_bcrypt := substr(v_trimmed, 4);
+    v_norm := regexp_replace(v_bcrypt, '^\$2[by]\$', '$2a$');
+    RETURN extensions.crypt(public._lb_sha256_hex(p_plain), v_norm) = v_norm;
+  END IF;
+
   IF v_trimmed ~ '^\$2[aby]\$' THEN
     v_norm := regexp_replace(v_trimmed, '^\$2[by]\$', '$2a$');
     RETURN extensions.crypt(p_plain, v_norm) = v_norm;
